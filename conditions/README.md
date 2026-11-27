@@ -112,8 +112,15 @@ template. Explicit overrides must remain within its exposed controls and bounds.
 under its `generations/` folder. Resumption uses `generate EXPERIMENT --resume NAME`
 with saved settings. See the [complete workflow](../docs/cli.md).
 
-Creation, validation, prompt assembly, OpenAI generation, incremental saving,
-resumption, status, and collection are implemented. Values are supplied through
-CLI arguments or condition JSON; `create --preview` shows the realized values
-and prompts. Interactive condition editing and evaluation remain future steps.
+Creation, validation, prompt assembly, OpenAI/Gemini generation, incremental
+saving, resumption, status, and collection are implemented. Values are supplied
+through CLI arguments or condition JSON; `create --preview` shows the realized
+values and prompts. Interactive condition editing remains future work.
+Independent [parser-based checks](../src/linguistic_eval/README.md) and
+[KFA analysis](../src/linguistic_eval/kfa_support/README.md) are implemented.
 The static example artifacts predate the working commands.
+
+Stratified word/theme and optional feature sampling are separate preparation
+steps. They save reusable assignments, not complete experiment templates.
+The [pilot workflow](../docs/pilot.md) shows how to combine them into per-text
+realized conditions and frozen requests before submitting generation jobs.

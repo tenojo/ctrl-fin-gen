@@ -249,6 +249,8 @@ def prepare_experiment(root, template, values=None, copy_from=None):
         # Copy realized values, not outputs. Reuse the frozen vocabulary/pool so
         # copying still works after an original input vocabulary file is removed.
         copied = load_experiment(root, copy_from)
+        if copied.request_plan is not None:
+            raise ValueError('Copying a sampled experiment requires --lemma-sampling for the new experiment.')
         old_source = copied.template['source_system_template']
         if any(old_source.get(key) != source[key] for key in ('id', 'version', 'sha256')):
             raise ValueError('--copy-from must use the same system-template definition.')
@@ -351,7 +353,8 @@ def prepare_experiment(root, template, values=None, copy_from=None):
     return prepared
 
 
-def create_experiment(root, name, template, values=None, copy_from=None, preview=False):
+def create_experiment(root, name, template, values=None, copy_from=None, preview=False, *,
+                      lemma_sampling=None, feature_sampling=None):
     """Prepare and return an experiment, saving it unless preview=True.
 
     A normal call reserves a new experiments/NAME folder and writes selection.json,
@@ -361,37 +364,54 @@ def create_experiment(root, name, template, values=None, copy_from=None, preview
 
     Preview returns the same prepared inputs without creating any folders/files.
     All value and layout validation happens before a destination is created.
+    lemma_sampling selects a completed sampling-build directory; feature_sampling
+    optionally supplies paired feature assignments. These produce a canonical
+    requests.jsonl and request_plan.json beside template/. Omitted features mean
+    no morphosyntactic instructions in this mode, independent of defaults.
     """
     destination = named_folder(Path(root) / 'experiments', name)
     if destination.exists() and not preview:
         raise FileExistsError(f'Experiment already exists: {destination}')
-    prepared = prepare_experiment(root, template, values, copy_from)
+    if feature_sampling is not None and lemma_sampling is None:
+        raise ValueError('--feature-sampling requires --lemma-sampling.')
+    if lemma_sampling is not None:
+        from .experiment_plans import prepare_sampled_experiment
+        prepared = prepare_sampled_experiment(
+            root, name, template, values, copy_from, lemma_sampling, feature_sampling,
+        )
+    else:
+        prepared = prepare_experiment(root, template, values, copy_from)
     if preview:
         return prepared
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.mkdir()  # No overwrite, including if another process wins the race.
     folder = destination / 'template'
     folder.mkdir()
+    if prepared.requests is not None:
+        from .experiment_plans import save_experiment_plan
+        save_experiment_plan(destination, prepared)
     prepared.template.update({'experiment': name, 'created_at': timestamp()})
     for key in prepared.prompts:
         filename = 'prompt_layout.txt' if key == 'layout' else key + '.txt'
         prepared.template['prompts'][key + '_file'] = filename
     write_json(folder / 'selection.json', prepared.selection)
-    write_json(folder / 'template.json', prepared.template)
     # These selected-definition snapshots support later auditing/evaluation.
     # The returned ExperimentInputs.controls still contains the full catalogues.
     used = {}
     for category, value in prepared.template['constraints'].items():
+        values = [r.conditions['constraints'][category] for r in prepared.requests] if prepared.requests else [value]
         if category == 'vocabulary_constraints':
-            keys = ['required_lemmas'] if value['items'] or value.get('sampling') else []
+            keys = ['required_lemmas'] if any(v['items'] or v.get('sampling') for v in values) else []
         elif category == 'length_constraints':
             keys = [key for key, target in value.items() if target is not None]
         else:
-            keys = [item['control'] for item in value['items']]
+            keys = sorted({item['control'] for v in values for item in v['items']})
         used[category] = {key: prepared.controls[category][key] for key in keys}
     write_json(folder / 'control_definitions.json', used)
     for key, text in prepared.prompts.items():
         (folder / prepared.template['prompts'][key + '_file']).write_text(text, encoding='utf-8')
+    # Publish the template reference only after all of its artifacts are present.
+    write_json(folder / 'template.json', prepared.template)
     return prepared
 
 
@@ -405,6 +425,8 @@ def load_experiment(root, name):
 
     New submissions use this path. Resuming an existing submission instead uses
     its frozen manifest/requests, so it does not need to rerender an experiment.
+    Sampled experiments additionally verify/load their canonical request plan;
+    the original sampling builds are not reopened.
     """
     folder = named_folder(Path(root) / 'experiments', name) / 'template'
     realized = read_json(folder / 'template.json')
@@ -417,13 +439,18 @@ def load_experiment(root, name):
     for category, reference in realized['catalogues'].items():
         if reference['sha256'] != references[category]['sha256']:
             raise ValueError('A shared control catalogue has changed; create a new experiment.')
-    validate_realized(system, realized, controls)
+    if not realized.get('request_plan'):
+        validate_realized(system, realized, controls)
     prompts = {}
     for key in ('system', 'user_prefix', 'user_reminder', 'layout'):
         path = folder / realized['prompts'][key + '_file']
         prompts[key] = path.read_text(encoding='utf-8')
     selection = read_json(folder / 'selection.json')
-    return ExperimentInputs(selection, realized, controls, prompts)
+    prepared = ExperimentInputs(selection, realized, controls, prompts)
+    if realized.get('request_plan'):
+        from .experiment_plans import load_experiment_plan
+        prepared.requests, prepared.request_plan = load_experiment_plan(folder.parent, prepared, system)
+    return prepared
 
 
 def prepare_requests(experiment, samples):
@@ -433,6 +460,12 @@ def prepare_requests(experiment, samples):
     Request-scope draws get distinct configuration IDs even if two draws coincide.
     Reusing this returned plan preserves identifiers and every realized choice.
     """
+    if experiment.requests is not None:
+        if samples is not None and samples != len(experiment.requests):
+            raise ValueError('Sample count must match the experiment request plan.')
+        return deepcopy(experiment.requests)
+    if experiment.template.get('request_plan'):
+        raise ValueError('The experiment request plan must be loaded before generation.')
     vocabulary = experiment.template['constraints'].get('vocabulary_constraints', {'items': []})
     requests = []
     for index in range(samples):

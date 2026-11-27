@@ -7,6 +7,7 @@ import re
 from ._files import digest, read_json, read_jsonl, write_text
 from .feature_extractor import EXTRACTOR_VERSION
 from .parser_process import PARSING_VERSION
+from .generation_sets import evaluation_folders, require_complete, validate_evaluation
 
 UPOS = set('ADJ ADP ADV AUX CCONJ DET INTJ NOUN NUM PART PRON PROPN PUNCT SCONJ SYM VERB X'.split())
 CHECKER_VERSION = '2'
@@ -136,13 +137,33 @@ def satisfaction_report(checks):
     }
 
 
-def check_folder(input_folder, *, constraints_path=None, features_folder=None, output_file=None, only_new=False):
-    """Check one Y folder; missing/error/stale analyses remain explicit failures."""
+def check_folder(input_folder, *, constraints_path=None, features_folder=None, output_file=None, only_new=False,
+                 allow_incomplete=False):
+    """Check a logical generation or experiment; incomplete sets require an opt-in."""
     folder = Path(input_folder).resolve()
+    if (folder / 'constraints.json').is_file() and constraints_path is None:
+        canonical = evaluation_folders(folder)
+        if canonical != [folder]:
+            return check_folder(canonical[0], features_folder=features_folder, output_file=output_file,
+                                only_new=only_new, allow_incomplete=allow_incomplete)
+    if not (folder / 'constraints.json').exists() and constraints_path is None:
+        generations = evaluation_folders(folder)
+        if not generations:
+            raise ValueError(f'No generation evaluations in {folder}. Run parse first.')
+        if features_folder is not None or output_file is not None:
+            raise ValueError('Feature/output overrides require one generation evaluation folder.')
+        for generation in generations:
+            require_complete(read_json(generation / 'constraints.json'), allow_incomplete=allow_incomplete)
+        results = [check_folder(generation, only_new=only_new, allow_incomplete=allow_incomplete)
+                   for generation in generations]
+        return {'output_folder': str(folder), 'generations': results,
+                **{key: sum(item[key] for item in results) for key in ('checked', 'reused', 'successes', 'errors')}}
     constraints_path = Path(constraints_path) if constraints_path else folder / 'constraints.json'
     features_folder = Path(features_folder) if features_folder else folder / 'feature_analysis'
     output_file = Path(output_file) if output_file else folder / 'constraint_satisfaction.jsonl'
-    entries = read_json(constraints_path)['texts']
+    index = read_json(constraints_path)
+    validate_evaluation(index, allow_incomplete=allow_incomplete)
+    entries = index['texts']
     previous = {r['text_id']: r for r in read_jsonl(output_file)} if only_new and output_file.exists() else {}
     reports, checked, reused = [], 0, 0
     for entry in entries:
@@ -179,7 +200,8 @@ def check_folder(input_folder, *, constraints_path=None, features_folder=None, o
         except (ValueError, KeyError) as exception:
             error = str(exception)
         report = {key: entry.get(key) for key in
-                  ('text_id', 'request_id', 'attempt_id', 'configuration_id', 'repetition_index')}
+                  ('text_id', 'request_id', 'attempt_id', 'configuration_id', 'repetition_index',
+                   'source_generation', 'source_folder', 'submission_id')}
         report.update(satisfaction_report(check_constraints(features, entry['constraints'])))
         if error:
             report.update(success=0, error=error)

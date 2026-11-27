@@ -4,6 +4,7 @@ from collections import Counter
 from pathlib import Path
 
 from ._files import digest, read_json, write_json
+from .generation_sets import evaluation_folders, require_complete, validate_evaluation
 
 EXTRACTOR_VERSION = '2'
 POLICIES = {
@@ -75,17 +76,41 @@ def extract_features(conllu: str):
     }
 
 
-def extract_folder(input_folder, output_folder=None, *, only_new=False):
-    """Write one feature JSON per .conllu, defaulting to sibling feature_analysis/."""
+def extract_folder(input_folder, output_folder=None, *, only_new=False, allow_incomplete=False):
+    """Extract one CoNLL-U folder, logical generation, or experiment evaluation root."""
     folder = Path(input_folder).resolve()
     if not folder.is_dir():
         raise ValueError(f'No CoNLL-U folder: {folder}')
+    generations = evaluation_folders(folder)
+    if generations:
+        if generations == [folder]:
+            require_complete(read_json(folder / 'constraints.json'), allow_incomplete=allow_incomplete)
+            return extract_folder(folder / 'conllus', output_folder, only_new=only_new,
+                                  allow_incomplete=allow_incomplete)
+        for generation in generations:
+            require_complete(read_json(generation / 'constraints.json'), allow_incomplete=allow_incomplete)
+        results = [extract_folder(generation, Path(output_folder) / generation.name if output_folder else None,
+                                  only_new=only_new, allow_incomplete=allow_incomplete) for generation in generations]
+        return {'output_folder': str(output_folder or folder), 'generations': results,
+                **{key: sum(item[key] for item in results) for key in ('extracted', 'reused', 'errors')}}
+    index_path = folder.parent / 'constraints.json'
+    index = read_json(index_path) if index_path.exists() else None
+    if index:
+        canonical = evaluation_folders(folder.parent)
+        if canonical != [folder.parent]:
+            return extract_folder(canonical[0], output_folder, only_new=only_new,
+                                  allow_incomplete=allow_incomplete)
+        validate_evaluation(index, allow_incomplete=allow_incomplete)
     output = Path(output_folder).resolve() if output_folder else folder.parent / 'feature_analysis'
     if output == folder:
         raise ValueError('Feature output must be separate from the CoNLL-U folder.')
     output.mkdir(parents=True, exist_ok=True)
     counts = {'output_folder': str(output), 'extracted': 0, 'reused': 0, 'errors': 0}
-    for path in sorted(folder.glob('*.conllu')):
+    paths = ([folder / (entry['text_id'] + '.conllu') for entry in index['texts']] if index
+             else sorted(folder.glob('*.conllu')))
+    for path in paths:
+        if not path.exists():
+            continue  # Recorded parser failures are reported by the check stage.
         text = path.read_text(encoding='utf-8')
         fingerprint = digest(text)
         target = output / (path.stem + '.json')

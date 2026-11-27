@@ -1,4 +1,6 @@
 # Isolated Python 3.11 worker; install CPU PyTorch first (scripts/setup_trankit.py).
+# Setup --device cuda uses these pins except torch, retaining the HPC module's
+# CUDA PyTorch and explicitly overriding Trankit's upstream torch<=2.0.1 metadata.
 # Source revision includes the Hugging Face download fix absent from PyPI.
 trankit @ git+https://github.com/nlp-uoregon/trankit.git@54e863327391262cf72f6adc1b0ff104e972a1dc
 torch==2.0.1

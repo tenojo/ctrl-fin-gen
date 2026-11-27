@@ -7,17 +7,33 @@ from ..storage import append_jsonl, read_json, read_jsonl, write_json
 TERMINAL = {'completed', 'incomplete', 'failed', 'cancelled'}
 
 class ResponsesProvider(Provider):
+    separate_artifacts = False
+
     def __init__(self, settings, workspace, client=None):
         """Accept an optional injected SDK client, without loading a production client."""
         super().__init__(settings, workspace)
         self._client = client
         self._owns_client = client is None
 
+    def _artifact_path(self, attempt_id, kind, *, existing=False):
+        """Resolve native evidence, retaining read support for older flat layouts."""
+        suffixes = {'requests': '-request.json', 'results': '.json', 'events': '-events.jsonl'}
+        legacy = self.workspace / f'{attempt_id}{suffixes[kind]}'
+        extension = '.jsonl' if kind == 'events' else '.json'
+        path = self.workspace / kind / f'{attempt_id}{extension}' if self.separate_artifacts else legacy
+        if existing and not path.exists() and legacy.exists():
+            return legacy
+        return path
+
+    def _save_response(self, attempt_id, body):
+        path = self._artifact_path(attempt_id, 'results')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(path, body)
+        return path
+
     def format_result(self, native_output, attempt):
             """Preserve the complete native body before extracting one terminal outcome."""
-            self.workspace.mkdir(parents=True, exist_ok=True)
-            path = self.workspace / f'{attempt.attempt_id}.json'
-            write_json(path, native_output)
+            path = self._save_response(attempt.attempt_id, native_output)
             parts, refusals = [], []
             for item in native_output.get('output') or []:
                 if item.get('type') != 'message' or item.get('role', 'assistant') != 'assistant':
@@ -44,7 +60,7 @@ class ResponsesProvider(Provider):
                 text=''.join(parts), model=native_output.get('model'),
                 usage=usage, error=error,
                 finish_reason=details.get('reason') or ('provider_error' if error or native_output.get('status') == 'failed' else 'stop'),
-                native_artifacts=[f'provider/{path.name}'],
+                native_artifacts=[f'provider/{path.relative_to(self.workspace).as_posix()}'],
             )
     
     def generate(self, attempt, on_event):
@@ -54,19 +70,23 @@ class ResponsesProvider(Provider):
         body = self.format_request(attempt.request)
         body['metadata'] = {'submission_id': attempt.submission_id,
                             'request_id': attempt.request.request_id}
-        write_json(self.workspace / f'{attempt.attempt_id}-request.json', body)
+        request_path = self._artifact_path(attempt.attempt_id, 'requests')
+        request_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(request_path, body)
         client = self.client  # Credential/setup failures happen before marking work in-flight.
         on_event(ProviderEvent('started', attempt.attempt_id))
         try:
             if self.settings.mode == 'stream':
                 final = None
+                event_path = self._artifact_path(attempt.attempt_id, 'events')
+                event_path.parent.mkdir(parents=True, exist_ok=True)
                 with client.responses.create(**body, stream=True) as stream:
                     for event in stream:
                         data = event.model_dump(mode='json')
-                        append_jsonl(self.workspace / f'{attempt.attempt_id}-events.jsonl', data)
+                        append_jsonl(event_path, data)
                         if 'response' in data:
                             response = data['response']
-                            write_json(self.workspace / f'{attempt.attempt_id}.json', response)
+                            self._save_response(attempt.attempt_id, response)
                             on_event(ProviderEvent('checkpoint', attempt.attempt_id,
                                                     checkpoint={'response_id': response.get('id')}))
                             if response.get('status') in TERMINAL:
@@ -95,13 +115,13 @@ class ResponsesProvider(Provider):
     def recover_request(self, attempt, checkpoint):
         """Use native saved evidence first, then retrieve a known stored response."""
         from openai import OpenAIError
-        path = self.workspace / f'{attempt.attempt_id}.json'
+        path = self._artifact_path(attempt.attempt_id, 'results', existing=True)
         body = read_json(path) if path.exists() else None
         # A recovered final response may be newer than the interrupted stream
         # journal. Never replace terminal evidence with an older progress event.
         if body and body.get('status') in TERMINAL:
             return RecoveryReport('finished', result=self.format_result(body, attempt))
-        for event in read_jsonl(self.workspace / f'{attempt.attempt_id}-events.jsonl'):
+        for event in read_jsonl(self._artifact_path(attempt.attempt_id, 'events', existing=True)):
             if 'response' in event:
                 body = event['response']
         if body and body.get('status') in TERMINAL:
@@ -113,7 +133,7 @@ class ResponsesProvider(Provider):
             body = self.client.responses.retrieve(response_id).model_dump(mode='json')
         except OpenAIError:
             return RecoveryReport('unknown')
-        write_json(path, body)
+        self._save_response(attempt.attempt_id, body)
         if body.get('status') in TERMINAL:
             return RecoveryReport('finished', result=self.format_result(body, attempt))
         return RecoveryReport('running')

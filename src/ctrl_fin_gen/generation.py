@@ -4,7 +4,7 @@ Preparation freezes requests. Providers translate/execute/normalize them. This
 module owns attempts, shared events, recovery policy and progress, and never
 examines a provider's opaque checkpoint or native artifacts.
 """
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,21 +27,39 @@ def validate_generation_settings(settings):
         raise ValueError('Token budget must be a positive integer.')
 
 
-def start_generation(root, experiment, name, settings, samples, provider=None, on_text=None, requests=None):
+def start_generation(root, experiment, name, settings, samples=None, provider=None, on_text=None, requests=None):
     """Freeze a new run, then execute it. requests optionally reuses an exact shared plan."""
     validate_generation_settings(settings)
-    if isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0:
+    if samples is not None and (isinstance(samples, bool) or not isinstance(samples, int) or samples <= 0):
         raise ValueError('Sample count must be a positive integer.')
     folder = generation_folder(root, experiment, name)
     if folder.exists():
         raise FileExistsError(f'Generation already exists: {folder}. Use --resume.')
     inputs = load_experiment(root, experiment)
+    if inputs.requests is not None:
+        if requests is not None:
+            requests = list(requests)
+            if requests != inputs.requests:
+                raise ValueError('External requests differ from the saved experiment request plan; create a new experiment.')
+        if samples is None:
+            samples = len(inputs.requests)
+    elif samples is None:
+        raise ValueError('--samples is required for experiments without a saved request plan.')
     plan = prepare_requests(inputs, samples) if requests is None else list(requests)
     if len(plan) != samples or len({r.request_id for r in plan}) != samples:
         raise ValueError('The request plan must contain the requested number of unique IDs.')
     for request in plan:
         if request.schema_version != SCHEMA_VERSION or request.repetition_index < 1:
             raise ValueError('Invalid shared request version or repetition index.')
+    return _start_submission(root, experiment, name, settings, plan, inputs.template, provider, on_text)
+
+
+def _start_submission(root, experiment, name, settings, plan, condition, provider, on_text, retry_of=None):
+    """Persist and execute a validated plan, including explicitly selected retries."""
+    validate_generation_settings(settings)
+    folder = generation_folder(root, experiment, name)
+    if folder.exists():
+        raise FileExistsError(f'Generation already exists: {folder}. Use --resume.')
     service = provider or create_provider(settings, folder / 'provider')
     try:
         service.validate_settings()
@@ -54,18 +72,85 @@ def start_generation(root, experiment, name, settings, samples, provider=None, o
         (folder / 'provider').mkdir()
         for request in plan:
             append_jsonl(folder / 'requests.jsonl', asdict(request))
-        write_json(folder / 'manifest.json', {
+        manifest = {
             'schema_version': SCHEMA_VERSION, 'submission_id': uuid4().hex,
             'experiment': experiment, 'name': name, 'created_at': timestamp(),
-            'samples': samples, 'settings': asdict(settings), 'condition': inputs.template,
+            'samples': len(plan), 'settings': asdict(settings), 'condition': condition,
             'request_plan_sha256': content_hash(folder / 'requests.jsonl'),
-        })
+        }
+        if retry_of is not None:
+            manifest['retry_of'] = retry_of
+        write_json(folder / 'manifest.json', manifest)
         write_json(folder / 'state.json', {'status': 'prepared', 'active': {},
                                          'batch_attempts': [], 'job': None, 'batch_checkpoint': {}})
         return resume_generation(root, experiment, name, provider=service, on_text=on_text)
     finally:
         if provider is None:
             service.close()
+
+
+def prepare_retry(root, experiment, name, source, request_ids, mode=None):
+    """Read-only preparation of exact failed/unfinished terminal requests from a saved run.
+
+    This does not reload current experiment/template/sampler inputs. The original
+    submission is the source of truth for both prompts and execution settings.
+    """
+    destination = generation_folder(root, experiment, name)
+    if destination.exists():
+        raise FileExistsError(f'Generation already exists: {destination}. Use --resume.')
+    if (not isinstance(request_ids, (list, tuple)) or not request_ids
+            or any(not isinstance(key, str) or not key.strip() for key in request_ids)
+            or len(set(request_ids)) != len(request_ids)):
+        raise ValueError('Select one or more distinct request IDs for retry.')
+    folder = generation_folder(root, experiment, source)
+    if (folder / '.lock').exists():
+        raise ValueError('The source submission is locked; wait until its writer has finished.')
+    manifest = load_manifest(folder)
+    result_path = folder / 'results.jsonl'
+    if not result_path.is_file():
+        raise ValueError('The source has no collected outcomes; collect/resume it before selecting retries.')
+    result_hash = content_hash(result_path)
+    rows = read_jsonl(folder / 'requests.jsonl')
+    requested = set(request_ids)
+    if requested - {row['request_id'] for row in rows}:
+        raise ValueError('A selected request ID is not in the source submission.')
+    results = read_jsonl(result_path)
+    selected_results = []
+    for key in request_ids:
+        outcomes = [row for row in results if row['request_id'] == key]
+        if any(row['status'] == 'completed' for row in outcomes):
+            raise ValueError(f'Request {key} already has a completed outcome in the source submission.')
+        if not outcomes or outcomes[-1]['status'] not in {'failed', 'incomplete', 'refused', 'cancelled'}:
+            raise ValueError(f'Request {key} has no terminal outcome; collect/resume the source first.')
+        result = outcomes[-1]
+        if result['submission_id'] != manifest['submission_id']:
+            raise ValueError('A selected result identifies a different source submission.')
+        selected_results.append({field: result[field] for field in ('request_id', 'attempt_id', 'status')})
+    if ((folder / '.lock').exists() or content_hash(result_path) != result_hash
+            or content_hash(folder / 'requests.jsonl') != manifest['request_plan_sha256']):
+        raise ValueError('The source submission changed while retry inputs were being read.')
+    settings = GenerationSettings(**manifest['settings'])
+    if mode is not None:
+        settings = replace(settings, mode=mode)
+    validate_generation_settings(settings)
+    plan = [GenerationRequest(**row) for row in rows if row['request_id'] in requested]
+    lineage = {
+        'generation': source, 'submission_id': manifest['submission_id'],
+        'request_plan_sha256': manifest['request_plan_sha256'], 'results_sha256': result_hash,
+        'outcomes': selected_results,
+    }
+    return settings, plan, manifest['condition'], lineage
+
+
+def retry_generation(root, experiment, name, source, request_ids, *, mode=None, preview=False,
+                     provider=None, on_text=None):
+    """Preview or execute a new named submission containing only selected terminal failures."""
+    settings, plan, condition, lineage = prepare_retry(root, experiment, name, source, request_ids, mode)
+    if preview:
+        return {'experiment': experiment, 'name': name, 'request_count': len(plan),
+                'settings': asdict(settings), 'retry_of': lineage,
+                'requests': [asdict(request) for request in plan]}
+    return _start_submission(root, experiment, name, settings, plan, condition, provider, on_text, lineage)
 
 
 def save_result(folder, result):

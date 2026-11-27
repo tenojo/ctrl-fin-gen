@@ -45,6 +45,43 @@ def clean_lemmas(items, unique=False):
     return cleaned
 
 
+def read_csv_lemmas(path, *, encoding, delimiter, column, where=None,
+                    remove_compound_markers=False, duplicate_policy='error'):
+    """Return normalized lemmas and provenance using explicit CSV import settings.
+
+    Keep source order and spelling; optionally filter rows and remove compound
+    markers before NFC normalization and duplicate checking. Missing columns,
+    incomplete rows, empty lemmas, and duplicate normalized lemmas are errors.
+    duplicate_policy='unique' instead retains the first occurrence. No source
+    file is modified and no sampling is performed.
+    """
+    if duplicate_policy not in ('error', 'unique'):
+        raise ValueError('duplicate_policy must be error or unique.')
+    path = Path(path).resolve()
+    filters = dict(where) if where is not None else {}
+    items = []
+    with path.open(encoding=encoding, newline='') as handle:
+        reader = csv.DictReader(handle, delimiter=delimiter)
+        columns = {column, *filters}
+        if not columns <= set(reader.fieldnames or []):
+            raise ValueError('The CSV does not contain the configured columns.')
+        for row in reader:
+            if any(row[key] is None for key in columns):
+                raise ValueError(f'The CSV has an incomplete row at line {reader.line_num}.')
+            if all(row[key] == str(value) for key, value in filters.items()):
+                lemma = row[column]
+                items.append(lemma.replace('#', '') if remove_compound_markers else lemma)
+    provenance = {
+        'path': str(path), 'sha256': content_hash(path),
+        'import': {
+            'encoding': encoding, 'delimiter': delimiter, 'column': column,
+            'where': filters, 'remove_compound_markers': remove_compound_markers,
+            'duplicate_policy': duplicate_policy,
+        },
+    }
+    return clean_lemmas(items, unique=duplicate_policy == 'unique'), provenance
+
+
 def read_lemmas(path):
     """Return (lemma_list, provenance) from text, JSON, or a CSV import specification.
 
@@ -70,23 +107,15 @@ def read_lemmas(path):
     allowed = required | {'where', 'remove_compound_markers', 'duplicate_policy'}
     if not isinstance(data, dict) or not required <= set(data) or set(data) - allowed:
         raise ValueError('A CSV import needs path, encoding, delimiter, and column; optional settings are where, remove_compound_markers, and duplicate_policy.')
-    # An explicit import recipe makes filtering/cleanup reproducible and auditable.
+    # Use the same reader as the lemma/theme sampler's CSV pool loader.
     source = (path.parent / data['path']).resolve()
-    items = []
-    with source.open(encoding=data['encoding'], newline='') as handle:
-        reader = csv.DictReader(handle, delimiter=data['delimiter'])
-        columns = {data['column'], *data.get('where', {})}
-        if not columns <= set(reader.fieldnames or []):
-            raise ValueError('The CSV does not contain the configured columns.')
-        for row in reader:
-            if all(row[key] == str(value) for key, value in data.get('where', {}).items()):
-                lemma = row[data['column']]
-                items.append(lemma.replace('#', '') if data.get('remove_compound_markers') else lemma)
-    policy = data.get('duplicate_policy', 'error')
-    if policy not in ('error', 'unique'):
-        raise ValueError('duplicate_policy must be error or unique.')
-    provenance.update({'import': data, 'source_path': str(source), 'source_sha256': content_hash(source)})
-    return clean_lemmas(items, unique=policy == 'unique'), provenance
+    items, imported = read_csv_lemmas(
+        source, encoding=data['encoding'], delimiter=data['delimiter'], column=data['column'],
+        where=data.get('where'), remove_compound_markers=data.get('remove_compound_markers', False),
+        duplicate_policy=data.get('duplicate_policy', 'error'),
+    )
+    provenance.update({'import': data, 'source_path': imported['path'], 'source_sha256': imported['sha256']})
+    return items, provenance
 
 
 def resolve_vocabulary(value, specification):

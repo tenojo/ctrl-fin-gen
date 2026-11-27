@@ -20,12 +20,17 @@ class ExperimentInputs:
         the selected-control snapshots saved in control_definitions.json.
     prompts: The actual strings under system, user_prefix, user_reminder, layout;
         these are text contents, whereas template['prompts'] holds configuration.
+    requests: The complete frozen request list for a sampled experiment, or None
+        for an ordinary fixed-input experiment. Its template marks variable fields.
+    request_plan: Preparation provenance/coverage/counts for a sampled experiment.
     """
 
     selection: dict
     template: dict
     controls: dict
     prompts: dict
+    requests: 'list[GenerationRequest] | None' = None
+    request_plan: dict | None = None
 
 
 # Generation records deliberately contain no SDK types or native API payloads.

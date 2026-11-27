@@ -17,11 +17,26 @@ require API credentials, a vLLM installation, a GPU, or a running server.
 | `test_google_provider.py` | Gemini API key options, real SDK serialization, streaming, local recovery, batch correlation and collection |
 | `test_vllm_python_provider.py` | The pending local-engine skeleton stays lazy and unregistered |
 | `test_generation.py` | Provider-independent execution, retries, result retention, and recovery |
+| `test_retry_generation.py` | Selected terminal-failure retries, inherited settings, read-only previews, streaming, lineage, sampled-plan subsets, source preservation, and retry-run resume |
+| `test_bulk_retries.py` | Automatic invalid/unknown selection, experiment globs, streaming/batch modes, retry history, pending-result collection, successful-request skipping, and independent error handling |
 | `test_preparation.py` | Template bounds, prompt rendering, vocabulary import and sampling |
+| `test_experiment_plans.py` | Completed sampling inputs, paired per-text plans, previews, coverage/provenance, automatic generation-plan loading, batch collection, and frozen resume |
+| `test_sampling.py` | Pool loading, LLM/random sampling, upper-tolerance pool caps, deviation reports, artifact organization, and interruption/retry recovery |
+| `test_stratification.py` | Generic occurrence targets, reusable allocations, tolerance reports, and reproducible random draws |
+| `test_sampling_cli.py` | Sampler preparation/execution/report CLI, source reuse, and local validation |
+| `test_sampling_responses.py` | OpenAI/vLLM structured Responses serialization and native evidence using simulated HTTP |
 | `test_cli.py` | General CLI behavior and provider registration |
 | `test_nlp.py` | Lazy parser imports, isolated worker protocol, missing/corrupted resources, and opt-in real Finnish-TDT integration |
 | `test_linguistic_eval.py` | Independent generation/evaluation imports, CLI argument validation and error handling |
 | `test_deterministic_workflow.py` | Three-stage file workflow, frozen constraints, exact feature matching, lengths, failures, replacement and incremental runs |
+| `test_logical_generations.py` | Original/retry consolidation, one completion per request, completeness guards, incremental parse reuse, experiment-wide extraction/checking, lineage validation, and matching KFA selection |
+| `test_parsing_batches.py` | Checked paragraph/span mapping, repeated texts, expanded words, batch protocol reuse, inference/mapping fallback, simulated CUDA memory cleanup, and per-text error isolation |
+| `test_parallel_parsing.py` | Independent concurrent CPU clients, thread budgets, cleanup, ordered original/retry batch output, incremental reuse, cache configuration, benchmark differences, and CLI routing |
+| `test_internal_batches.py` | Effective neural batch sizes, large-model divisors, per-instance isolation, upstream drift guards, CLI/subprocess/pool routing, startup logs, and source-only checks against installed Trankit DataLoader calls |
+| `test_conllu_metadata.py` | Stable document/sentence IDs, source-based sentence text, punctuation/line breaks, MWT/empty-node alignment, idempotence, unchanged token annotations, hash guards, metadata-only copies, and downstream extraction/checking without inference |
+| `test_constraint_reporting.py` | Sentence-only tolerance, planned/usable denominators, unavailable analyses, frozen setting grouping, duplicate rejection, read-only notebook loading, verified sampling pairs, optional KFA missingness, stratified contrasts/interactions, tied-rank correlations, and SVG/HTML views |
+| `test_constraint_plots.py` | Notebook-local plot semantics, paired counts, unavailable/absent denominators, profile units, histogram legends, conditional correlations, and single-output widget rendering; requires optional notebook dependencies |
+| `test_notebook_analyses.py` | Six-view denominators, morphosyntax-only difficulty, disjoint occurrence groups, GLMM/NB gradients and simulated recovery, quadrature sensitivity, prompt-aware permutations, full-family BH/BY, matched KFA bootstrap, and notebook helper locations |
 
 The provider tests use the actual SDK with `httpx2.MockTransport`: outgoing
 requests and incoming responses go through SDK serialization/parsing, but are

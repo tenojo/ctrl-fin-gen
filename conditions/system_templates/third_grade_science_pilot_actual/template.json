@@ -1,0 +1,123 @@
+{
+  "schema_version": "0.4",
+  "template_id": "third_grade_science_pilot_actual",
+  "template_version": 4,
+  "language": "fi",
+  "prompts": {
+    "system_file": "system.txt",
+    "user_prefix_file": "user_prefix.txt",
+    "user_reminder_file": "user_reminder.txt",
+    "layout_file": "prompt_layout.txt",
+    "renderer": "fi_sectioned_v1",
+    "section_groups": {
+      "length_constraints": [
+        "length_constraints"
+      ],
+      "vocabulary_constraints": [
+        "vocabulary_constraints",
+        "vocabulary_complexity_constraints"
+      ],
+      "morphosyntactic_constraints": [
+        "linguistic_constraints",
+        "syntax_tree_constraints",
+        "part_of_speech_constraints"
+      ]
+    }
+  },
+  "categories": {
+    "vocabulary_constraints": {
+      "item_type": "lemma",
+      "count_range": {
+        "min": 0,
+        "max": 5
+      },
+      "default_items": [],
+      "min_occurrences_per_item": 1,
+      "catalogue_file": "../../linguistic_controls/vocabulary_controls.json",
+      "control": "required_lemmas"
+    },
+    "linguistic_constraints": {
+      "item_type": "morpho_lexical_target",
+      "count_range": {
+        "min": 0,
+        "max": 5
+      },
+      "default_items": [],
+      "catalogue_file": "../../linguistic_controls/linguistic_controls.json",
+      "allowed_controls": [
+        "Case=Ine",
+        "PronType=Rel",
+        "PartForm=Pres"
+      ],
+      "default_occurrences": {
+        "min": 1,
+        "max": null
+      }
+    },
+    "length_constraints": {
+      "catalogue_file": "../../linguistic_controls/length_controls.json",
+      "controls": {
+        "number_of_sentences": {
+          "allow_disable": true,
+          "default": null,
+          "value_bounds": {
+            "minimum": 10,
+            "maximum": 20
+          }
+        }
+      }
+    },
+    "syntax_tree_constraints": {
+      "item_type": "catalogue_target",
+      "count_range": {
+        "min": 0,
+        "max": null
+      },
+      "default_items": [],
+      "catalogue_file": "../../linguistic_controls/syntax_tree_controls.json",
+      "allowed_controls": [
+        "nsubj"
+      ]
+    },
+    "part_of_speech_constraints": {
+      "item_type": "part_of_speech_target",
+      "count_range": {
+        "min": 0,
+        "max": 1
+      },
+      "default_items": [],
+      "catalogue_file": "../../linguistic_controls/part_of_speech_controls.json",
+      "allowed_controls": [
+        "SCONJ"
+      ],
+      "default_occurrences": {
+        "min": 1,
+        "max": null
+      }
+    }
+  },
+  "selection_limits": {
+    "morphosyntactic_targets": {
+      "categories": [
+        "linguistic_constraints",
+        "syntax_tree_constraints",
+        "part_of_speech_constraints"
+      ],
+      "min": 0,
+      "max": 3
+    }
+  },
+  "artifact_type": "system_template",
+  "request_fields": {
+    "audience": {
+      "tunable": true,
+      "default": {
+        "description": "Teksti on tarkoitettu 3. luokan oppilaille."
+      }
+    },
+    "prompt": {
+      "tunable": true,
+      "default": ""
+    }
+  }
+}

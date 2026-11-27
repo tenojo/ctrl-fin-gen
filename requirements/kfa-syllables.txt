@@ -1,0 +1,2 @@
+# Optional explicit syllabification backend; not needed for the legacy counter.
+FinnSyll==2.0.0

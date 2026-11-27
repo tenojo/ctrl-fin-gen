@@ -8,11 +8,17 @@ __pycache__/
 
 # Internal documentation
 docs/
+data/*
+analysis*
 
 # Results and outputs
 examples/
 experiments/
 evaluations/
+archv_experiments/
+
+# Test bash scripts
+*.sh
 
 #Codex and envs
 .codex

@@ -83,10 +83,10 @@ class WorkflowTests(unittest.TestCase):
     def write_rows(self, path, rows):
         write_text(path, ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
 
-    def run_stages(self, *, only_new=False):
-        parsed = parse_folder(self.generation, parser=self.parser, only_new=only_new)
-        extracted = extract_folder(self.output / 'conllus', only_new=only_new)
-        checked = check_folder(self.output, only_new=only_new)
+    def run_stages(self, *, only_new=False, allow_incomplete=False):
+        parsed = parse_folder(self.generation, parser=self.parser, only_new=only_new, allow_incomplete=allow_incomplete)
+        extracted = extract_folder(self.output / 'conllus', only_new=only_new, allow_incomplete=allow_incomplete)
+        checked = check_folder(self.output, only_new=only_new, allow_incomplete=allow_incomplete)
         return parsed, extracted, checked
 
     def reports(self):
@@ -113,11 +113,11 @@ class WorkflowTests(unittest.TestCase):
         self.create_generation('Z')
         outcomes = parse_folder(self.experiment, parser=self.parser)
         self.assertEqual(len(outcomes), 2)
-        self.assertEqual(outcomes[0]['parsed'], 2)
-        self.assertEqual(outcomes[0]['skipped_results'], 3)
+        self.assertEqual(outcomes[0]['parsed'], 1)
+        self.assertEqual(outcomes[0]['skipped_results'], 4)
         entries = read_json(self.output / 'constraints.json')['texts']
-        self.assertEqual([e['attempt_id'] for e in entries], ['a0', 'a4'])
-        self.assertEqual(len(list((self.output / 'conllus').glob('*.conllu'))), 2)
+        self.assertEqual([e['attempt_id'] for e in entries], ['a0'])
+        self.assertEqual(len(list((self.output / 'conllus').glob('*.conllu'))), 1)
         custom = self.root / 'custom'
         parse_folder(self.generation, custom, parser=self.parser)
         self.assertTrue((custom / 'constraints.json').exists())
@@ -139,8 +139,8 @@ class WorkflowTests(unittest.TestCase):
         rows.append({**rows[0], 'attempt_id': 'new-attempt'})
         self.write_rows(self.generation / 'results.jsonl', rows)
         parsed, extracted, checked = self.run_stages(only_new=True)
-        self.assertEqual((parsed[0]['parsed'], extracted['extracted'], checked['checked']), (1, 1, 1))
-        self.assertEqual(len(self.reports()), 2)
+        self.assertEqual((parsed[0]['parsed'], extracted['extracted'], checked['checked']), (0, 0, 0))
+        self.assertEqual(len(self.reports()), 1)
 
     def test_changed_conditions_recheck_without_reparsing_text(self):
         self.run_stages()
@@ -174,7 +174,9 @@ class WorkflowTests(unittest.TestCase):
         results = read_jsonl(self.generation / 'results.jsonl')
         results[0]['text'] += ' Uusi virke.'
         self.write_rows(self.generation / 'results.jsonl', results)
-        self.parser.conllu = CONLLU + '1\tUusi\tuusi\tADJ\t_\t_\t0\troot\t_\t_\n\n'
+        self.parser.conllu = CONLLU + ('1\tUusi\tuusi\tADJ\t_\t_\t2\tamod\t_\t_\n'
+                                      '2\tvirke\tvirke\tNOUN\t_\t_\t0\troot\t_\t_\n'
+                                      '3\t.\t.\tPUNCT\t_\t_\t2\tpunct\t_\t_\n\n')
         parsed = parse_folder(self.generation, parser=self.parser, only_new=True)
         self.assertEqual(parsed[0]['parsed'], 1)
         self.assertEqual(check_folder(self.output, only_new=True)['errors'], 1)
@@ -234,7 +236,7 @@ class WorkflowTests(unittest.TestCase):
         rows = read_jsonl(self.generation / 'results.jsonl')
         rows[0]['status'] = 'failed'
         self.write_rows(self.generation / 'results.jsonl', rows)
-        self.run_stages(only_new=True)
+        self.run_stages(only_new=True, allow_incomplete=True)
         self.assertEqual(self.reports(), [])
         self.assertEqual(list((self.output / 'conllus').glob('*.conllu')), [])
 

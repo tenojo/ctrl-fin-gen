@@ -68,3 +68,23 @@ Those three settings are optional. By default rows are unfiltered, compound
 markers are retained, and duplicate lemmas raise an error. Source paths, hashes,
 import settings, and sampling seeds are recorded in the realized template.
 
+## Using saved word/theme and feature assignments
+
+A condition file realizes one set of inputs. A sampler's `selections.jsonl`
+contains many assignments and is a different format: do not supply it to
+`--condition`, `--lemmas-file`, or `generate --requests` directly.
+
+Instead, supply the completed build directories to
+`create --lemma-sampling DIR [--feature-sampling DIR]`, alongside the sentence
+bounds and any common audience/prompt-text settings. Creation takes words/themes
+from the lemma build and routes the paired feature IDs to their catalogue
+categories. It validates every request, freezes the complete plan with the
+experiment, and records source hashes and stable selection IDs. Omitting the
+feature source means no morphosyntactic instruction.
+
+Do not provide vocabulary, theme, or feature selections in the condition JSON
+when using this mode; those would conflict with the saved assignments. See the
+[pilot workflow](../docs/pilot.md#6-materialize-the-experiments-and-request-plans)
+for the supported commands. The same content assignments can be reused across
+lengths and feature conditions without sampling them again.
+

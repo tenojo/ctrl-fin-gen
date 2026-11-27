@@ -54,6 +54,8 @@ def build_messages(experiment, vocabulary=None):
     an OpenAI Responses payload by generation.py.
     """
     values = experiment.template
+    if values.get('request_plan'):
+        raise ValueError('This experiment has per-request inputs; use its saved request plan.')
     groups = {}
     for category, value in values['constraints'].items():
         lines = []

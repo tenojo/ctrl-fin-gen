@@ -1,410 +1,303 @@
 # ctrl-fin-gen
 
-A Python package and CLI for controlled Finnish text generation for education
-and research. OpenAI and the Gemini API support generation, streaming, and
-background batch jobs. The vLLM server adapter shares the Responses implementation;
-the vLLM Python adapter is a skeleton. Parser-based checks run as a separate
-workflow; fluency evaluation and filtering remain future stages. Generation keeps
-every returned outcome.
+Controlled Finnish text generation for education and research. The workflow is:
+**choose a system template → prepare content and controls → create experiments
+and frozen requests → generate → collect → evaluate**.
 
-Requires Python 3.10 or newer. From this repository's root folder:
+For the planned third-grade science experiment, follow the
+[pilot workflow](docs/pilot.md). It records the completed word/theme runs and
+the remaining steps for the 24 experimental conditions.
+
+## 1. Choose or define a system template
+
+Start in [`conditions/system_templates/`](conditions/system_templates/README.md).
+A system template defines the available controls, their defaults and permitted
+ranges, the audience, and the prompt layout. It is the reusable specification
+from which experiments are prepared.
+
+| File in a system-template folder | What to define |
+| --- | --- |
+| `template.json` | Unique template ID/version, catalogue references, allowed controls, bounds, defaults, and editable fields |
+| `system.txt` | Instructions applying to the complete response, including output format |
+| `user_prefix.txt` | General task, such as writing reading-comprehension materials |
+| `prompt_layout.txt` | Placement of length, vocabulary, morphosyntax, audience, theme, and reminder sections |
+| `user_reminder.txt` | Closing instructions |
+
+Use an existing folder, or copy it to a new named folder and give the derivative
+its own `template_id`. Edit its exposed controls and prompt files before creating
+experiments. Control definitions and Finnish feature wording come from
+[`conditions/linguistic_controls/`](conditions/README.md); select existing keys
+rather than duplicating their definitions. Template authoring currently means
+editing these files; there is no template-creation wizard.
+
+The pilot uses `third_grade_science_pilot_actual`: 0–5 lemmas, up to three
+morphosyntactic targets from its five-feature pool, and sentence counts within
+10–20. Those bounds permit values; the experiment chooses the actual levels.
+For example, `--sentences 10 10` requests exactly ten sentences.
+
+Requires Python 3.10+. Install and run commands from the repository root, where
+the CLI finds `conditions/` and `experiments/`:
 
 ```bash
 python -m pip install -e .
 ctrl-fin-gen --help
 ```
 
-The CLI uses `conditions/` and `experiments/` under the current working folder.
-This initial version ships templates in the repository, so run the examples here.
-`python -m ctrl_fin_gen` is an equivalent entry point.
+`python -m ctrl_fin_gen` is an equivalent entry point. No credentials are needed
+for template validation or local preparation.
 
-The source packages follow the stages of the workflow:
+## 2. Prepare the words, themes, and optional features
 
-| Package | Responsibility |
+Choose how each text will receive its content:
+
+| Intended inputs | Preparation route |
 | --- | --- |
-| `src/ctrl_fin_gen/` | Prepare/validate generation constraints, render prompts, generate texts, and save provider outcomes |
-| [`src/linguistic_eval/`](src/linguistic_eval/README.md) | Parse saved texts, extract CoNLL-U features, and compare them with frozen constraints |
-| Future sibling packages | Fluency/custom evaluation, filtering, and statistical analysis |
+| One fixed lemma list and theme | Supply `--lemmas` / `--lemmas-file` and `--prompt` when creating the experiment |
+| Random lemma draws without themes or corpus-level occurrence targets | Use `create --vocabulary-pool ... --sample-lemmas ... --selection-scope request` |
+| Reusable, stratified word sets and LLM-selected themes | Use the separate `sample` workflow below |
+| Stratified morphosyntactic feature sets | Prepare a separate `sample` run with `--kind features --method random` |
 
-Generation ends with saved outcomes. An application-level coordinator can later
-invoke evaluation after generation through the saved-artifact interfaces; the
-generation package itself does not run evaluation. Linguistic evaluation provides
-the independent `parse`, `extract`, and `check` stages. See its
-[module guide](src/linguistic_eval/README.md).
-
-## Prepare and preview an experiment
+For an LLM sampler, preparation loads/normalizes a pool, assigns occurrence
+targets, and saves settings. Execution then selects actual words and themes:
 
 ```bash
-ctrl-fin-gen create science_pilot \
-  --template third_grade_sciencebook_pilot \
-  --sentences 5 5 \
-  --max-word-length 10 \
-  --lemmas koulu kirja taulu \
-  --linguistic-controls Case=Gen Case=Par \
-  --syntax-controls acl:relcl \
-  --prompt "Kirjoita lyhyt kertomus koulupäivästä." \
+ctrl-fin-gen sample prepare build/example_words_3 \
+  --source data/pilot_actual/test_word_list.csv --where selected=1 \
+  --items-per-generation 3 --generations 1000 --kind lemmas --method llm \
+  --backend openai --model gpt-6-luna --reasoning-effort none
+ctrl-fin-gen sample run build/example_words_3
+ctrl-fin-gen sample report build/example_words_3
+```
+
+Only the LLM `sample run` command above makes model requests. Preparation and
+reporting are local. For the pilot, **reuse the completed sampling runs** instead
+of repeating this example. A sampler's `--generations 1000` means 1,000 content
+assignments, not 1,000 reading texts already generated.
+
+`selections.jsonl` stores the actual chosen items and, for LLM lemma sampling,
+themes. Reuse these rows across lengths and optional feature conditions. A
+sampling `manifest.json` stores targets/settings; using it as a new sampler's
+source samples new assignments. The [sampling guide](docs/sampling.md) explains
+normalization, occurrence tolerances, random sampling, and recovery.
+
+## 3. Create and preview the realized experiment
+
+For a fixed set of inputs, choose values exposed by the system template:
+
+```bash
+ctrl-fin-gen create science_example \
+  --template third_grade_science_pilot_actual \
+  --sentences 10 10 --lemmas metsä puu lehti \
+  --linguistic-controls Case=Ine PronType=Rel --pos-controls SCONJ \
+  --prompt "Kirjoita metsäretkestä, jolla lapset tutkivat puita." \
   --preview
 ```
 
-Preview prints the realized settings and exact system/user messages as JSON,
-without creating files. Remove `--preview` to save the experiment. No API key is
-needed for preparation. Audience defaults come from the template and can be
-changed with `--audience "Kohderyhmän kuvaus"`.
+Preview prints the realized settings and exact system/user messages without
+writing an experiment. Remove `--preview` to save it. Audience defaults come
+from the template; `--audience` overrides them when allowed. Unsupported controls
+and values outside the template bounds fail during preparation.
 
-The maximum word length uses the unit exposed by the selected template
-(`characters` in the current pilots). The output-token budget below is a separate
-model setting. Unsupported controls and values outside template bounds fail
-before the experiment is created.
+`create --condition FILE.json` accepts reusable input values; explicit CLI values
+override them. Omitted values use template defaults. An empty `--lemmas`,
+`--linguistic-controls`, `--syntax-controls`, or `--pos-controls` explicitly clears
+that category. Empty controls add no presence or absence instruction. See
+[condition-file examples](conditions/inputs.md).
 
-Use `--condition FILE.json` for reusable values and numeric linguistic targets;
-CLI values override the corresponding fields. A new experiment can reuse an
-existing experiment's values:
+The saved experiment lives under `experiments/science_example/template/`, with
+the realized values, input selection, prompt snapshots, selected definitions, and
+references/hashes for its source system template and catalogues. A new experiment
+can copy values using `--copy-from science_example` with the same source template.
+Changed source definitions require a new experiment for new submissions;
+existing submissions resume their frozen requests.
 
-```bash
-ctrl-fin-gen create science_comparison \
-  --template third_grade_sciencebook_pilot \
-  --copy-from science_pilot \
-  --sentences 4 4
-```
+## 4. Freeze the requests for the experiment
 
-The system template stays under `conditions/system_templates/`. Only its
-reference, realized values, prompt text/layout, and selected control definitions
-are saved under the experiment's `template/` folder. Shared definitions remain
-under `conditions/linguistic_controls/`.
+For a fixed experiment, `generate --samples N` prepares N requests from the saved
+values before contacting a provider. With fixed lemmas and a fixed theme, all N
+requests use those same inputs. Request-scoped vocabulary draws are frozen here.
 
-## Generate texts with OpenAI
-
-Set `OPENAI_API_KEY` in your environment before generation. Use a model available
-to your account in place of `MODEL`. Model and reasoning-effort compatibility are
-checked by the API; the CLI does not maintain a hard-coded model list.
+For an experiment with a **different sampled word list, theme, and feature set
+per text**, supply completed sampling builds to the same `create` command:
 
 ```bash
-ctrl-fin-gen generate science_pilot \
-  --name openai_stream --backend openai --model MODEL \
-  --max-length 2000 --samples 5 --stream
+ctrl-fin-gen create pilot_actual_l3_f1_s10 \
+  --template third_grade_science_pilot_actual \
+  --lemma-sampling build/pilot_actual/lemmas_3 \
+  --feature-sampling build/pilot_actual/features_1 \
+  --sentences 10 10 --preview
 ```
 
-`--reasoning-effort low` is an OpenAI-owned option. Provider-specific flags and
-validation live in that provider module. Without `--stream` or `--batch`, requests run
-sequentially without token streaming. If `--name` is omitted, the CLI asks for it.
-Experiment and generation names must be new, single folder names.
+This validates every assignment and shows the request count, source coverage
+reports, and three example prompts. Remove `--preview` to save the experiment
+and its complete request plan. Omit `--feature-sampling` for no morphosyntactic
+instruction; no absent-feature build is needed. The zero-lemma build still
+supplies its saved themes.
 
-For a batch:
+Rows are paired by matching selection IDs; counts must match. The source builds
+remain unchanged. `create` freezes exact prompts and per-text conditions in
+`experiments/NAME/requests.jsonl`, with hashes and provenance in
+`request_plan.json`. The template explicitly marks varying fields as
+`per_request`, rather than representing the first row as the entire experiment.
+Inline lemma/feature selections and a replacement theme conflict with this mode.
+
+`generate` automatically uses this saved plan and inherits its request count.
+See the [pilot workflow](docs/pilot.md#6-materialize-the-experiments-and-request-plans)
+for preparing all 24 cells through `create`.
+
+## 5. Run the generation
+
+Set `OPENAI_API_KEY` in the environment used to run generation. For the fixed
+example above, submit a batch:
 
 ```bash
-ctrl-fin-gen generate science_pilot \
-  --name openai_batch --backend openai --model MODEL \
-  --max-length 2000 --samples 5 --batch
-ctrl-fin-gen status science_pilot openai_batch
-ctrl-fin-gen collect science_pilot openai_batch
+ctrl-fin-gen generate science_example \
+  --name luna_batch --backend openai --model gpt-6-luna \
+  --reasoning-effort none --max-output-tokens 2000 --samples 5 --batch
 ```
 
-`status` checks the saved job. `collect` downloads available output/error files
-and writes normalized results, matched by sample ID. It is safe to repeat.
-If a completed batch returns fewer records than requested, collection reports
-`missing_results` and the remaining count without inventing replacement outputs.
+This command starts model work. `--max-output-tokens` is the output budget,
+separate from the requested sentence count. Choose it to accommodate the intended
+length; a token limit does not enforce ten or twenty sentences.
 
-## Generate texts with Gemini
+For an experiment created from samplings, omit `--requests` and `--samples`:
+the experiment's frozen plan and count are used automatically. An explicit
+`--samples` must match that count. Other experiments can still reuse an external
+plan with `--requests PATH/requests.jsonl --samples N`. For sequential requests
+omit `--batch`; add `--stream` to
+display text as it arrives. `--batch` and `--stream` are mutually exclusive.
+Model/parameter compatibility is checked by the service.
 
-Install the optional Google SDK in your active Python/conda environment:
+Generation supports OpenAI and Gemini (`google_cloud` is a Gemini alias). The
+sampler also supports a vLLM Responses server; that adapter is not registered for
+the text-generation CLI. See the [CLI and provider reference](docs/cli.md) for
+Gemini installation, provider settings, request reuse, and recovery.
+
+## 6. Check progress and collect the generations
 
 ```bash
-python -m pip install -e ".[google]"
-export GEMINI_API_KEY="YOUR_API_KEY"
+ctrl-fin-gen status science_example luna_batch
+ctrl-fin-gen collect science_example luna_batch
 ```
 
-The `gemini` backend uses the Gemini Developer API with an API key. No Google
-Cloud project, ADC login, or Cloud Storage bucket is needed. See the
-[Google Gen AI SDK documentation](https://googleapis.github.io/python-genai/)
-for API key setup and supported models.
-
-```bash
-ctrl-fin-gen generate science_pilot \
-  --name gemini_stream --backend gemini --model MODEL \
-  --max-length 2000 --samples 5 --stream
-```
-
-`GOOGLE_API_KEY` is also accepted and takes precedence if both standard key
-variables are set. Use `--google-api-key-env MY_KEY_VARIABLE` to select a specific
-variable. Only that variable's name is frozen in the manifest; the secret is
-loaded at execution time and never saved in submission files. Resume uses the
-same variable name. Omit `--stream` for ordinary sequential requests.
-
-The earlier backend spelling `google_cloud` remains an alias for `gemini`.
-Project-based settings are no longer supported; old project-based submissions
-remain intact and require a fresh Gemini submission.
-
-Optional provider settings:
-
-| Flag | Purpose |
-| --- | --- |
-| `--google-api-key-env` | Environment variable holding the API key |
-| `--google-temperature` | Sampling temperature, 0–2 |
-| `--google-top-p` | Nucleus sampling, 0–1 |
-| `--google-top-k` | Positive integer sampling limit |
-| `--google-seed` | Generation seed, separate from vocabulary sampling |
-| `--google-thinking-budget` | Thinking token budget; 0 disables it and -1 selects automatic budgeting where supported |
-| `--google-thinking-level` | `minimal`, `low`, `medium`, or `high`; use instead of a thinking budget |
-| `--google-timeout` | Per-request timeout in seconds; defaults to 120 |
-
-Model-specific parameter support is checked by Google. Unspecified sampling and
-thinking options use the service defaults. One request asks for one text; thought
-parts stay in native artifacts and are excluded from the normalized text.
-
-Batch jobs use the same key through Gemini's Files and Batch APIs:
-
-```bash
-ctrl-fin-gen generate science_pilot \
-  --name gemini_batch --backend gemini --model MODEL \
-  --max-length 2000 --samples 5 --batch
-ctrl-fin-gen status science_pilot gemini_batch
-ctrl-fin-gen collect science_pilot gemini_batch
-```
-
-The provider uploads keyed JSONL, submits the job, and downloads available output
-when collected. Inputs and downloaded outputs are retained locally. Results are
-matched by attempt key, including repeated prompts and out-of-order responses.
-Collection is safe to repeat. Remote files are left under Gemini's file lifecycle;
-the CLI does not delete them automatically.
-
-## Results and recovery
+Batch collection downloads available native output/error records and writes
+normalized outcomes matched to their requests. Repeat collection as needed;
+it is safe to repeat. Immediate/streaming runs save terminal outcomes as they
+arrive. Generation keeps incomplete texts, refusals, and failures too.
 
 Each submission lives in `experiments/EXPERIMENT/generations/NAME/`:
 
-| File | Contents |
+| Artifact | Purpose |
 | --- | --- |
-| `manifest.json` | Saved model/settings, realized condition snapshot, source hashes |
-| `requests.jsonl` | Backend-independent prompts, resolved conditions, configuration IDs, repetition indices, request IDs |
-| `results.jsonl` | One normalized outcome per finished attempt, including response text and grouping IDs |
-| `state.json` | Progress, active request, batch job ID |
-| `attempts.jsonl` | Shared execution-attempt history, including retries |
-| `events.jsonl` | Shared started, text-delta, and opaque checkpoint events |
-| `provider/` | Provider-owned native requests, responses, streams, and batch files |
+| `manifest.json` | Frozen model/settings, experiment snapshot, source references, request-plan hash |
+| `requests.jsonl` | Exact prompts, per-text realized conditions, request/configuration IDs and repetition indices |
+| `results.jsonl` | Returned text, terminal status, usage and request/attempt identifiers |
+| `state.json` | Progress and batch job information |
+| `attempts.jsonl`, `events.jsonl` | Attempt history, retries, streaming evidence, recovery checkpoints |
+| `provider/` | Native requests, responses, streams, batch inputs, and downloaded files |
 
-Streaming text is displayed on stderr; command summaries are JSON on stdout.
-Every terminal response is saved before the next request. Partial responses,
-refusals, and provider errors are retained with their status; they are not
-filtered out. Unfinished text fragments remain in `events.jsonl`; native stream evidence is in `provider/`.
+`results.jsonl` is the collected generation dataset. Join it to `requests.jsonl`
+using `request_id` within the submission; retain `attempt_id` when counting
+outcomes. For varied-input plans, the request's conditions are the per-text
+targets. The manifest's experiment snapshot does not replace them.
 
-```bash
-ctrl-fin-gen generate science_pilot --resume openai_stream
-```
-
-Resume reuses saved settings and prompts, skips finished samples, and retrieves
-a known response ID where supported. It does not continue from an exact token.
-OpenAI responses are submitted with `store: true` to support retrieval. Google
-recovers terminal responses from local files or its saved stream journal; it
-cannot retrieve an interrupted content request by response ID. SDK automatic
-generation retries are disabled so attempts remain explicit. Google SDK automatic
-continuation is also disabled: a length-limited response remains incomplete.
-
-When a connection fails before a response/job ID is saved, resume first tries to
-reconcile batch submissions using provider-owned metadata/checkpoints. If the outcome is still unknown,
-it stops. To explicitly allow another attempt, which may create a duplicate
-remote request and additional API charges:
+Resume an interrupted submission with its saved settings:
 
 ```bash
-ctrl-fin-gen generate science_pilot --resume openai_stream --retry-unknown
+ctrl-fin-gen generate science_example --resume luna_batch
 ```
 
-After a hard process crash, a submission's `.lock` file may remain. Remove it only
-once you have confirmed that no process is writing to that submission. An
-unfinished final JSONL line is backed up as `.partial` before recovery.
+Resume preserves terminal outcomes and does not redraw content or automatically
+replace failed/incomplete texts. Unknown remote outcomes stop for review;
+`--retry-unknown` explicitly permits another attempt. See
+[recovery details](docs/cli.md#recovery-and-request-reuse).
 
-The shared submission schema is now **1.0**. Older prototype runs remain intact;
-the new runner rejects them and requires a fresh submission, without migration
-or automatic replay. Frozen request-plan hashes are checked before execution.
-
-New submissions validate source-template/catalogue hashes. If you edit those
-sources, create a new experiment; existing submissions can still resume their
-frozen requests.
-
-## Vocabulary selection
-
-`--lemmas` uses exactly the supplied list, including an explicitly empty list.
-`--lemmas-file` accepts a UTF-8 text list (one lemma per line) or a JSON list.
-Sampling happens during preparation:
+Retry unsuccessful requests automatically, without selecting request IDs:
 
 ```bash
-ctrl-fin-gen create sampled_pilot --template template_pilot \
-  --vocabulary-pool words.txt --sample-lemmas 3 --seed 42 \
-  --selection-scope request
+ctrl-fin-gen generate 'pilot_actual_*' --resume luna_batch_v1 \
+  --retry-mode stream --retry-invalid --retry-unknown
 ```
 
-The default scope is `condition`: one selected list for repeated generations.
-`request` freezes the pool and seed, then prepares each sample's list before any
-API requests. Resume never redraws vocabulary. Seed `0` is valid. CSV imports
-require an explicit JSON import specification; see [input examples](conditions/inputs.md).
-Frequency/Zipf complexity controls require the future Parsebank integration and
-currently fail clearly if selected.
+`--retry-invalid` selects failed/incomplete/refused/cancelled outcomes.
+`--retry-unknown` selects unresolved requests without a terminal outcome. Use
+either flag alone or both together. Use `--retry-mode batch` for batch retries.
+The quoted pattern applies the operation to every matching experiment; an exact
+experiment name works too.
 
-## Python use and tests
+Add `--preview` for local counts without model calls. Model/settings and prompts
+are inherited, retry run names are automatic, and successes from earlier retries
+are skipped. Known running work is not duplicated. See the
+[retry workflow](docs/cli.md#retry-saved-experiments-by-outcome).
 
-The CLI calls ordinary package functions, which can also be used from research
-scripts or a future GUI:
+## 7. Analyze the saved texts
 
-```python
-from pathlib import Path
-from ctrl_fin_gen.prepare import prepare_experiment
-from ctrl_fin_gen.prompts import build_messages
+Generation and evaluation are separate. After configuring the optional Finnish
+parser, run the independent parse, extract, and check stages:
 
-prepared = prepare_experiment(Path.cwd(), "third_grade_sciencebook_pilot")
-messages = build_messages(prepared)
+```bash
+linguistic-eval parse --input-folder experiments/science_example --only-new
+linguistic-eval extract --input evaluations/deterministic_checks/science_example --only-new
+linguistic-eval check --input evaluations/deterministic_checks/science_example --only-new
 ```
 
-Run the automated tests after installation:
+An original generation and its retries form one logical generation. The pipeline
+selects one completed text per original request and writes one combined evaluation
+under the original generation name. All three commands accept experiment scope;
+there is no need to loop through retry folders. Incomplete request plans are
+rejected by default; `--allow-incomplete` opts into partial analysis explicitly.
+
+The [linguistic-evaluation guide](src/linguistic_eval/README.md) covers parser
+setup, per-text constraint checks, provenance, and output locations. CPU setup
+uses `python3.11 scripts/setup_trankit.py`; GPU setup has a
+[separate guide](src/linguistic_eval/trankit_support/GPU.md).
+Parsing supports `--workers 4 --threads 8` for four CPU model processes sharing
+an eight-thread budget, or `--device cuda --batch-size 8` for batched GPU parsing.
+Defaults remain one worker and one text per call. Each CPU worker loads its own
+model. The [throughput guide](src/linguistic_eval/README.md#faster-parsing) covers
+memory, incremental reuse, and a benchmark that compares speed and annotations.
+`--tokenizer-batch-size` and `--tagger-batch-size` independently control the actual
+neural minibatches; passage `--batch-size` alone leaves those internal limits
+unchanged. Their defaults remain upstream values.
+New CoNLL-U exports include document IDs, sentence IDs, and original sentence text
+comments. Older saved parses can receive these comments without inference using
+`linguistic-eval annotate-conllu`; see the
+[metadata export workflow](src/linguistic_eval/README.md#add-sentence-comments-to-older-saved-parses).
+
+[KFA extraction and corpus comparison](src/linguistic_eval/kfa_support/README.md)
+are also implemented and consume saved parses. MAUVE, fluency evaluation,
+filtering, and reading-comprehension question generation remain later work.
+Keep the complete generation pool when defining evaluated subsets.
+
+For interactive review, open [constraint_satisfaction.ipynb](notebooks/constraint_satisfaction.ipynb),
+select the saved evaluation root and generation, and use **Restart Kernel → Run All**
+in the `ctrl` kernel. Install its optional dependencies from
+`requirements/notebooks.txt` (Matplotlib, pandas, ipywidgets and SciPy).
+
+The six views cover success by constraint family, success versus control counts,
+individual-feature/triplet difficulty, natural versus requested feature
+occurrence, top-20 KFA effects against the same-length l0_f0 baseline, and
+conditional control–feature correlations. Statistical buttons run local model
+fits, bootstrap intervals and permutation/FDR families on the saved data.
+Full KFA extraction runs in memory; generation and parsing are never launched.
+Automatic exports remain deferred, and detailed tables are in the appendix.
+
+All notebook-specific functions are together in
+[notebooks/constraint_report/](notebooks/constraint_report/README.md), with a file
+map for loading, summaries, models, resampling, plots and UI wiring. Core
+linguistic measurements remain reusable in `src/linguistic_eval/`. GLUE success
+colours are retained. After editing a helper, restart the notebook kernel.
+
+## Development and further documentation
+
+The CLI uses ordinary functions in `src/ctrl_fin_gen/`; independent analysis
+lives in `src/linguistic_eval/`. Preparation and prompt rendering require no API
+client. Run the offline tests after installation:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-Tests use temporary experiment folders, fake providers, and the real OpenAI and
-Google SDKs with in-memory HTTP transports. They require no credentials or paid requests.
-They cover preparation, CLI commands, streaming, interruption recovery, batch
-collection, and preservation of partial/error outputs. The project maintainer
-has also confirmed successful live OpenAI generation after the provider refactor.
-The automated suite remains offline and requires no API credentials.
-Google tests run when `.[google]` is installed and are skipped otherwise.
-Generation, resumable file upload/download, and batches all pass through the real
-SDK with simulated HTTP. The project maintainer confirmed successful live Gemini
-streaming generation on 2026-11-10. Live non-streaming, batch, and interruption
-recovery checks remain pending. See [test coverage](tests/README.md).
-
-See [conditions](conditions/README.md) for the three template tiers. Older planning
-artifacts predate the runtime manifest format; create a fresh experiment and
-submission for testing.
-
-## Finnish parsing and deterministic checks
-
-Trankit-large with **UD_Finnish-TDT** is available as an optional local parser.
-It runs in a separate Python 3.11 environment, so the main project can keep its
-newer Python and provider SDKs. From the repository root, with Python 3.11 and Git
-installed:
-
-```bash
-python3.11 scripts/setup_trankit.py
-```
-
-This creates `.venv-trankit/`, installs pinned CPU dependencies and a pinned
-Trankit source revision containing the Hugging Face download fix, downloads the
-pinned Finnish-TDT and XLM-R-large models into `.cache/trankit-large-tdt/`, checks
-their integrity, and parses a Finnish sample. Both directories are ignored by Git.
-Allow roughly **4 GB of disk space** and several GB of available RAM. No GPU or
-Hugging Face account is needed. Linux x86-64 / Python 3.11 is the verified worker
-platform; the setup includes macOS/Windows paths but those platforms are untested.
-On Windows, invoke the setup with `py -3.11 scripts/setup_trankit.py`.
-
-Parse an experiment or one generation, then extract features and check its targets:
-
-```bash
-linguistic-eval parse --input-folder experiments/science_pilot
-linguistic-eval extract --input evaluations/deterministic_checks/science_pilot/gemini_stream_1/conllus
-linguistic-eval check --input evaluations/deterministic_checks/science_pilot/gemini_stream_1
-```
-
-Each generation receives `constraints.json`, `conllus/`, `feature_analysis/`, and
-`constraint_satisfaction.jsonl`. Only completed attempts are evaluated, using their
-frozen request constraints. Matching is strict, with `#` removed from lemmas for
-checking; word lengths always count characters. Reruns replace outputs by default;
-add `--only-new` to reuse unchanged entries. See the
-[workflow guide](src/linguistic_eval/README.md) for output overrides and report semantics.
-
-After setup, use the main project's Python environment as usual:
-
-```bash
-python -m linguistic_eval parse-text --text "Koulussa lapset lukevat kirjoja."
-python -m linguistic_eval parse-text --input Finnish.txt --format conllu
-```
-
-The `linguistic-eval parse-text` entry point is equivalent after installing/reinstalling
-the project. JSON output contains the original text, Trankit's native annotations
-(including token spans, lemmas, POS, morphology, and dependencies), CoNLL-U, and
-parser provenance: source/model revisions, resource SHA-256 hashes, library
-versions, CPU settings, and seed. Output goes to stdout; model-loading messages
-go to stderr. Redirect the JSON output to save an analyzed artifact. CoNLL-U-only
-output omits the provenance envelope, so use JSON for reproducible checking.
-
-For multiple texts, keep a worker alive and load the model only once:
-
-```python
-from linguistic_eval.trankit_support import TrankitParser
-
-with TrankitParser() as parser:
-    first = parser.parse("Koulussa lapset lukevat kirjoja.")
-    second = parser.parse("Opettaja auttaa heitä.")
-    print(first["analysis"]["sentences"][0]["tokens"])
-```
-
-Normal parsing is offline, verifies the resource hashes once per worker, and
-fails explicitly if setup is missing or a resource changed. It does not contact
-Trankit's old server or silently download a different model. Setup can be rerun;
-downloads resume through Hugging Face's cache. Upstream's language name `finnish`
-means **TDT**; `finnish-ftb` is a different model.
-
-The default cache is relative to the current working folder. When running from
-elsewhere, pass `cache_dir=` / `--cache-dir` or set
-`CTRL_FIN_GEN_TRANKIT_CACHE` to an absolute path. A custom worker location can be
-selected with `python=` / `--python` or `CTRL_FIN_GEN_TRANKIT_PYTHON`. Setup accepts
-`--env-dir` and `--cache-dir`; use the same locations when parsing.
-
-The worker uses CPU inference, one thread, fixed seeds, and PyTorch deterministic
-algorithms. `threads=` / `--threads` changes the thread count and records it in
-the output. These settings support repeatability in the pinned environment;
-cross-platform bitwise equivalence is not promised. Raw compound markers
-(such as `#`) and multi-word expansions remain in CoNLL-U; the extractor records
-its normalization and counting policy separately. Whitespace-spanning word tokens
-are split before tagging and lemmatization, with repairs recorded in provenance.
-Word-length failures include the actual offending words and character counts. Parser errors raise
-`ParserError`; they must not be interpreted as failed linguistic constraints.
-Generation does not automatically parse or filter its outputs.
-
-Run the optional real-model integration test after setup:
-
-```bash
-CTRL_FIN_GEN_TEST_TRANKIT=1 python -m unittest discover -s tests -p 'test_nlp.py' -v
-```
-
-It checks Finnish annotations and repeatability within a worker, after an
-intervening text, and after restarting the worker. Ordinary tests do not download
-or load NLP models. To check just the worker dependencies, run
-`.venv-trankit/bin/python -m pip check`.
-
-Resources come from [Trankit](https://github.com/nlp-uoregon/trankit), its
-[official model mirror](https://huggingface.co/uonlp/trankit), and
-[XLM-R-large](https://huggingface.co/FacebookAI/xlm-roberta-large).
-Use their respective license/citation terms, including the
-[Finnish-TDT treebank](https://universaldependencies.org/treebanks/fi_tdt/).
-
-
-## Provider interface and request reuse
-
-`providers/base.py` defines the provider interface. `generation.py` owns common
-execution/progress only. Each provider owns native formatting, SDK calls,
-status/error interpretation, and recovery. Register new implementations
-in `providers/__init__.py`; no backend branch belongs in the shared runner.
-OpenAI and Gemini are registered. The existing vLLM server adapter remains
-available for development/testing but is not yet in the production registry.
-
-`providers/vllm_python.py` provides a documented `VLLMPythonProvider` skeleton.
-It implements the interface with explicit pending-work errors and remains
-unregistered. Its engine configuration, chat-template handling, sampling options,
-local inference grouping and cleanup will be chosen before implementation.
-Local grouping belongs in `generate_many`; persistent cloud batch jobs are a
-separate capability. No vLLM dependency or GPU is required to import the package.
-
-Reuse a prepared request plan without resampling or changing prompts:
-
-```bash
-ctrl-fin-gen generate science_pilot --name another_model \
-  --backend openai --model MODEL --max-length 2000 --samples 5 \
-  --requests experiments/science_pilot/generations/openai_stream/requests.jsonl
-```
-
-The sample count must match the reused plan. Each request produces one intended
-text; `configuration_id` and one-based `repetition_index` record planned grouping.
-Condition-scope vocabulary shares a configuration across the requests;
-request-scope sampling gives each draw its own configuration. An independent
-texts-per-sampled-configuration control is future work. Retries keep the request
-ID and assign a new attempt ID. All terminal attempts stay in `results.jsonl`;
-progress counts requests separately. Resume preserves known terminal failures,
-refusals and incomplete outputs as well as completed texts.
+See [test coverage](tests/README.md), [template authoring](conditions/system_templates/README.md),
+[condition inputs](conditions/inputs.md), [sampling](docs/sampling.md),
+[CLI/provider details](docs/cli.md), and the [pilot workflow](docs/pilot.md).
