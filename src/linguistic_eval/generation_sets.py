@@ -14,14 +14,19 @@ def _file_hash(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+def _generation_scope(folder):
+    if (folder / 'template/template.json').is_file():
+        return folder, None
+    if folder.parent.name == 'generations' and (folder.parent.parent / 'template/template.json').is_file():
+        return folder.parent.parent, folder.name
+    return None, None
+
+
 def generation_families(input_folder):
     """Return logical roots/families for an experiment or any member generation."""
     folder = Path(input_folder).resolve()
-    if (folder / 'template/template.json').is_file():
-        experiment, selected = folder, None
-    elif folder.parent.name == 'generations' and (folder.parent.parent / 'template/template.json').is_file():
-        experiment, selected = folder.parent.parent, folder.name
-    else:
+    experiment, selected = _generation_scope(folder)
+    if experiment is None:
         raise ValueError('Supply an experiment with template/template.json, or one of its generations.')
     directory = experiment / 'generations'
     manifests = {path.name: (path, read_json(path / 'manifest.json'))
@@ -152,6 +157,20 @@ def logical_generations(input_folder, *, allow_incomplete=False):
                         for root, members in families]
 
 
+def frozen_constraints(request, manifest):
+    """Use the saved request and honor the prototype's per-request vocabulary."""
+    conditions = request.get('conditions', manifest.get('condition'))
+    if not isinstance(conditions, dict) or 'constraints' not in conditions:
+        request_id = request.get('request_id', request.get('sample_id'))
+        raise ValueError(f'Missing frozen constraints for {request_id}.')
+    constraints = conditions['constraints']
+    if 'vocabulary' in request:
+        return {**constraints, 'vocabulary_constraints': {
+            **constraints['vocabulary_constraints'], 'items': request['vocabulary'],
+        }}
+    return constraints
+
+
 def validate_evaluation(index, *, allow_incomplete=False):
     """Reject partial/stale selections before extraction or constraint checking."""
     require_complete(index, allow_incomplete=allow_incomplete)
@@ -161,6 +180,17 @@ def validate_evaluation(index, *, allow_incomplete=False):
         selected = {item['text_id'] for item in runs[0]['selected']}
         if selected != {item['text_id'] for item in index['texts']}:
             raise ValueError('Generation selection changed; rerun parse to consolidate the original and its retries.')
+
+
+def default_evaluation_folder(generation):
+    """Write new evaluations locally and resume saved evaluations in place."""
+    experiment = generation.parent.parent
+    local = experiment / 'evaluations' / generation.name
+    legacy = experiment.parent.parent / 'evaluations/deterministic_checks' / experiment.name / generation.name
+    for folder in (local, legacy):
+        if (folder / 'constraints.json').is_file() or (folder / 'conllus').is_dir():
+            return folder
+    return local
 
 
 def evaluation_folders(folder):
@@ -183,6 +213,13 @@ def evaluation_folders(folder):
                     return [canonical]
                 raise ValueError('This is a separate retry evaluation; rerun parse for its original logical generation.')
         return [folder]
+    if _generation_scope(folder)[0] is not None:
+        _, families = generation_families(folder)
+        candidates = [default_evaluation_folder(root) for root, _ in families]
+        evaluations = [path for path in candidates if (path / 'constraints.json').is_file()]
+        if not evaluations:
+            raise ValueError(f'No saved evaluations in {folder}. Run parse first.')
+        return evaluations
     if not folder.is_dir():
         raise ValueError(f'No evaluation folder: {folder}')
     children = [path for path in sorted(folder.iterdir()) if (path / 'constraints.json').is_file()]

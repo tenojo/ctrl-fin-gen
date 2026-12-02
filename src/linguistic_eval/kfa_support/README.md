@@ -17,14 +17,17 @@ TCBC_f_a at runtime.
 | `lauseenvastike.py` | **New, provisional** construction detector and candidate audit |
 | `conllu.py` | CoNLL-U reading, tree validation, non-overlapping snippets |
 | `parsebank.py` | **New** persistent exact-wordform SQLite Zipf index |
-| `corpus.py` | Corpus selection, identifiers, feature caches and manifests |
+| `references.py` | Reference document boundaries, identifiers, and TCBC book metadata |
+| `corpus.py` | Generated corpus selection, feature caches and manifests |
 | `statistics.py` | Weighted Cohen's d and leave-one-book-out influence |
 | `bootstrap.py` | Optional book-cluster resampling using cached moments |
 | `comparison.py` | Comparison files and reproducibility metadata |
 | `../../../notebooks/kfa_comparisons.ipynb` | Separate results/review notebook |
-| `../../../scripts/audit_kfa_legacy.py` | Optional direct comparison against original TCBC_tools |
 
 ## Commands
+
+Use a [comparison file](COMPARISON_FILES.md) to repeat named comparisons across
+several saved experiments or generation runs.
 
 Reference-corpus cleaning belongs to the independent `finnish-conllu-cleaner`
 project. KFA only reads supplied `.conllu` files. It can verify both legacy
@@ -113,8 +116,12 @@ books contribute their full contents. Snippets never cross book boundaries.
 Generation texts remain whole by default; `--snippet-sentences 10` or `20` also
 works there when desired. Neither corpus is trimmed to match the other's count.
 
-`--parse-root PATH` denotes the **experiment-level** evaluation directory even
-when selecting one generation. Model filters use saved `settings.model` exactly.
+By default, KFA finds each run's evaluation under the source experiment's
+`evaluations/` folder or the older `evaluations/deterministic_checks/<experiment>/`
+location. If both contain a saved evaluation for a run, KFA uses the
+experiment-local one. Use `--parse-root PATH` to select an alternate
+**experiment-level** evaluation directory, even when selecting one generation.
+Model filters use saved `settings.model` exactly.
 Other `--where PATH=JSON` filters can traverse `conditions`, `settings`, `request`
 `result`, and `execution_settings`, including numeric list indices. Missing paths
 do not match.
@@ -149,6 +156,73 @@ For multiple HEAD=0 rows within one sentence, the unit remains included but its
 six tree-based measurements become missing; the audit identifies the
 sentence and roots. Missing heads and cycles stop extraction. Literal underscore
 PUNCT/SYM FORMs are retained as annotated punctuation/symbols.
+
+### Add a reference corpus
+
+Provide a name, register, and directory of annotated CoNLL-U files. For example,
+extract a news reference for ordinary KFA comparisons.
+
+```bash
+python -m linguistic_eval.kfa_main extract-reference \
+  --input /path/to/parsed_news --name local-news --register news \
+  --output analysis/KFA/corpora/local_news.json \
+  --parsebank-index analysis/KFA/resources/parsebank.sqlite
+```
+
+Use the resulting manifest with `compare --reference`. Use matching feature
+settings on both sides, including the Parsebank index or `--without-parsebank`,
+the syllable engine, and the fused-form policy. Manifests produced with an older
+KFA implementation signature need a fresh extraction to compare with new ones.
+
+The input can contain subdirectories. A file without `# newdoc` markers supplies
+one document with an ID based on its path relative to the corpus folder. When a
+file contains document markers, KFA retains the marked IDs and keeps the documents
+separate. Repeated IDs within the same file are distinguished by occurrence.
+Whole documents are the default. `--snippet-sentences 10` or `20` keeps snippets
+within document boundaries and retains the final short snippet. Audited sentence
+spans are relative to the document.
+
+Use `extract-tcbc` for TCBC's genre and age selection, book provenance, and book-level
+resampling. For profile distance with a generic reference, extract the 10- or
+20-sentence snippets that match your generated settings. [Generic profile comparison](../profile_distance/README.md#compare-with-a-generic-reference)
+
+### Preview a generated cohort
+
+Run the selector against the saved experiment before extracting KFA features.
+
+```bash
+python -m linguistic_eval.kfa_main extract-generations \
+  --input experiments/science_pilot --run luna_batch_v1 \
+  --requested-control Case=Ine --check-status failed --preview
+```
+
+`--run` accepts an original generation name. Repeat it to select several runs.
+`--requested-control` matches exact names in the frozen instructions, including
+lemmas, length controls, UD features and relations. Repeat it to require every
+listed control. A group prefix such as `linguistic_constraints:Case=Ine` resolves
+names shared by several groups. Combine these filters with `--model` or `--where`.
+
+`--check-status` filters by the overall saved result.
+
+| Status | Meaning |
+| --- | --- |
+| `passed` | All requested checks passed. |
+| `failed` | At least one measured control failed, even if another check was unavailable. |
+| `unavailable` | The report has a parser or analysis error, or checks were unavailable or unsupported with no measured violation. |
+| `not-checked` | There is no report row for this text, or the row no longer matches the saved request and evaluation inputs. |
+
+The example selects texts that requested `Case=Ine` and failed any control. To
+select measured failures of inessive itself, use `--failed-control Case=Ine`.
+Repeating `--failed-control` requires a measured failure on every named control.
+Run `linguistic-eval check --only-new --input EXPERIMENT` to refresh check results
+after updating parses or constraints.
+
+The preview writes JSON to stdout with counts before and after the check filter
+and coverage by outcome. It needs no feature cache or Parsebank index. To extract
+the same cohort, replace `--preview` with `--output PATH` and either
+`--parsebank-index PATH` or `--without-parsebank`. Extraction requires usable
+CoNLL-U for every selected text. The corpus manifest records the filters and
+the selected text IDs.
 
 ## Cache and audit files
 

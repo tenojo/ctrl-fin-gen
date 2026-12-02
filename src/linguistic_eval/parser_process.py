@@ -1,17 +1,26 @@
 """Parse completed saved outputs using one backend, without importing generation."""
 
-from copy import deepcopy
 from pathlib import Path
 from time import monotonic
 from typing import Mapping, Protocol
 
 from ._files import digest, read_json, read_jsonl, write_json, write_text
 from .progress import ProgressTracker
-from .generation_sets import logical_generations
+from .generation_sets import default_evaluation_folder, frozen_constraints, logical_generations
 from .parsing_batches import parse_batch
 from .conllu_metadata import CONLLU_METADATA_VERSION, MissingSentenceText, annotate_conllu
+from .saved_parses import PARSE_TABLE, SavedParses, parse_metadata_line, read_parse_checkpoint, write_parse_table
 
 PARSING_VERSION = '2'
+
+
+def _validate_output_location(destination, experiment, *, allow_evaluation_root=False):
+    path = destination.resolve()
+    evaluations = experiment / 'evaluations'
+    if path == evaluations and allow_evaluation_root:
+        return
+    if path.is_relative_to(experiment) and evaluations not in path.parents:
+        raise ValueError('Evaluation output must be outside the source experiment or under its evaluations/ directory.')
 
 
 def _same_batch_settings(metadata, execution):
@@ -19,6 +28,13 @@ def _same_batch_settings(metadata, execution):
     return (old.get('batch_size', 1) == execution['batch_size']
             and all(old.get(key) == execution[key]
                     for key in ('tokenizer_batch_size', 'tagger_batch_size')))
+
+
+def _reusable(metadata, entry, execution, conllu):
+    return (metadata.get('status') == 'parsed' and metadata.get('parsing_version') == PARSING_VERSION
+            and metadata.get('text_sha256') == entry['text_sha256']
+            and metadata.get('conllu_sha256') == digest(conllu)
+            and _same_batch_settings(metadata, execution))
 
 
 class TextParser(Protocol):
@@ -50,20 +66,16 @@ def parse_generation(generation_dir, output_dir, *, parser: TextParser, only_new
         _run = runs[0]
     generation_dir, output_dir = _run['root'], Path(output_dir).resolve()
     experiment = generation_dir.parent.parent
-    if output_dir == experiment or experiment in output_dir.parents:
-        raise ValueError('Evaluation output must be outside the source experiment folder.')
+    conllus = output_dir / 'conllus'
+    _validate_output_location(output_dir, experiment)
+    _validate_output_location(conllus, experiment)
     entries, seen = [], set()
     for selected in _run['selected']:
         request, result, source = selected['request'], selected['result'], selected['source']
         request_id = result.get('request_id', result.get('sample_id'))
         attempt_id, text_id = result['attempt_id'], selected['text_id']
         seen.add(text_id)
-        conditions = request.get('conditions', source['manifest'].get('condition'))
-        if not isinstance(conditions, dict) or 'constraints' not in conditions:
-            raise ValueError(f'Missing frozen constraints for {request_id}.')
-        constraints = deepcopy(conditions['constraints'])
-        if 'vocabulary' in request:
-            constraints['vocabulary_constraints']['items'] = request['vocabulary']
+        constraints = frozen_constraints(request, source['manifest'])
         text = result.get('text', '')
         if not isinstance(text, str):
             raise ValueError(f'Invalid text for {request_id}.')
@@ -86,7 +98,6 @@ def parse_generation(generation_dir, output_dir, *, parser: TextParser, only_new
                                for source in _run['sources']],
         'texts': entries,
     })
-    conllus = output_dir / 'conllus'
     conllus.mkdir(parents=True, exist_ok=True)
     # Remove only files owned by a previously indexed, now absent completed text.
     for old in previous['texts']:
@@ -101,10 +112,16 @@ def parse_generation(generation_dir, output_dir, *, parser: TextParser, only_new
               'completed_requests': len(entries), 'complete': _run['index']['complete']}
     tracker = ProgressTracker(f'Generation {generation_dir.name}', len(entries), progress, unit='texts')
     pending = []
+    completed = {}
     counts.update(batches=0, batch_fallbacks=0, batch_size=batch_size, workers=workers)
 
     def done():
         return counts['parsed'] + counts['reused'] + counts['errors']
+
+    def record_parse(metadata):
+        checkpoint.write(parse_metadata_line(metadata).encode('utf-8'))
+        checkpoint.flush()
+        completed[metadata['text_id']] = metadata
 
     def flush():
         if not pending:
@@ -147,46 +164,50 @@ def parse_generation(generation_dir, output_dir, *, parser: TextParser, only_new
                 path.unlink(missing_ok=True)
                 metadata.update(status='error', error=str(error))
                 counts['errors'] += 1
-            write_json(path.with_suffix('.json'), metadata)
+            record_parse(metadata)
             tracker.update(done(), f"{metadata['status']} {generation_dir.name}/{entry['text_id']}; "
                            f"batch time {monotonic() - started:.1f}s", force=True)
         pending.clear()
 
-    for entry in entries:
-        document = f'{generation_dir.name}/{entry["text_id"]}'
-        path = conllus / (entry['text_id'] + '.conllu')
-        metadata_path = path.with_suffix('.json')
-        old = read_json(metadata_path) if only_new and metadata_path.exists() else {}
-        # Reuse a valid parse from an older separate retry evaluation folder.
-        # The canonical generation now owns the selected text; originals remain.
-        if only_new and not path.exists() and entry['source_generation'] != generation_dir.name:
-            previous_path = output_dir.parent / entry['source_generation'] / 'conllus' / path.name
-            previous_metadata = previous_path.with_suffix('.json')
-            if previous_path.is_file() and previous_metadata.is_file():
-                candidate = read_json(previous_metadata)
-                conllu = previous_path.read_text(encoding='utf-8')
-                if (candidate.get('status') == 'parsed' and candidate.get('parsing_version') == PARSING_VERSION
-                        and candidate.get('text_sha256') == entry['text_sha256']
-                        and candidate.get('conllu_sha256') == digest(conllu)
-                        and _same_batch_settings(candidate, execution)):
-                    write_text(path, conllu)
-                    old = candidate
-        provenance = {key: entry[key] for key in
-                      ('request_id', 'attempt_id', 'source_generation', 'source_folder', 'submission_id')}
-        if (only_new and path.exists() and old.get('status') == 'parsed'
-                and old.get('parsing_version') == PARSING_VERSION
-                and old.get('text_sha256') == entry['text_sha256']
-                and old.get('conllu_sha256') == digest(path.read_text(encoding='utf-8'))
-                and _same_batch_settings(old, execution)):
-            if any(old.get(key) != value for key, value in provenance.items()) or not metadata_path.exists():
-                write_json(metadata_path, {**old, **provenance})
-            counts['reused'] += 1
-            tracker.update(done(), f'reused {document}', force=True)
-            continue
-        pending.append((entry, path, provenance))
-        if len(pending) >= batch_size * workers:
-            flush()
-    flush()
+    checkpoint_path = output_dir / (PARSE_TABLE + '.partial')
+    previous_parses = SavedParses(output_dir) if only_new else None
+    retry_parses = {}
+    with checkpoint_path.open('a+b' if only_new else 'wb') as checkpoint:
+        interrupted = read_parse_checkpoint(checkpoint) if only_new else {}
+        for entry in entries:
+            text_id, source_generation = entry['text_id'], entry['source_generation']
+            document = f'{generation_dir.name}/{text_id}'
+            path = conllus / (text_id + '.conllu')
+            provenance = {key: entry[key] for key in
+                          ('request_id', 'attempt_id', 'source_generation', 'source_folder', 'submission_id')}
+            reusable = None
+            if only_new and path.is_file():
+                old = interrupted.get(text_id) or previous_parses.metadata(text_id)
+                if old and _reusable(old, entry, execution, path.read_text(encoding='utf-8')):
+                    reusable = old
+            elif only_new and source_generation != generation_dir.name:
+                # Bring forward parses from older separate retry evaluations.
+                if source_generation not in retry_parses:
+                    retry_parses[source_generation] = SavedParses(output_dir.parent / source_generation)
+                retry = retry_parses[source_generation]
+                previous_path = retry.conllus / path.name
+                if previous_path.is_file():
+                    candidate = retry.metadata(text_id)
+                    conllu = previous_path.read_text(encoding='utf-8')
+                    if _reusable(candidate, entry, execution, conllu):
+                        write_text(path, conllu)
+                        reusable = candidate
+            if reusable is not None:
+                record_parse({**reusable, **provenance, 'text_id': text_id})
+                counts['reused'] += 1
+                tracker.update(done(), f'reused {document}', force=True)
+                continue
+            pending.append((entry, path, provenance))
+            if len(pending) >= batch_size * workers:
+                flush()
+        flush()
+        write_parse_table(output_dir, (completed[entry['text_id']] for entry in entries))
+    checkpoint_path.unlink()
     if not entries:
         tracker.update(0, 'no completed texts', force=True)
     return counts
@@ -194,35 +215,28 @@ def parse_generation(generation_dir, output_dir, *, parser: TextParser, only_new
 
 def parse_experiment(experiment_dir, output_dir, *, parser: TextParser, only_new=False, progress=None,
                      allow_incomplete=False, batch_size=1):
-    """Parse each original generation with its retries into one canonical folder."""
-    _, runs = logical_generations(experiment_dir, allow_incomplete=allow_incomplete)
-    outputs = []
-    for number, run in enumerate(runs, 1):
-        if progress:
-            progress(f"Generation {number}/{len(runs)}: {run['root'].name}")
-        outputs.append(parse_generation(run['root'], Path(output_dir) / run['root'].name, parser=parser,
-                                        only_new=only_new, progress=progress,
-                                        allow_incomplete=allow_incomplete, batch_size=batch_size, _run=run))
-    return outputs
+    """Compatibility entry point that groups output by original run name."""
+    return parse_folder(experiment_dir, output_dir, parser=parser, only_new=only_new, progress=progress,
+                        allow_incomplete=allow_incomplete, batch_size=batch_size, _group_output=True)
 
 
 def parse_folder(input_folder, output_folder=None, *, parser: TextParser, only_new=False, progress=None,
-                 allow_incomplete=False, batch_size=1):
+                 allow_incomplete=False, batch_size=1, _group_output=False):
     """Detect scope and resolve retry inputs to their original logical generation."""
     folder = Path(input_folder).resolve()
     experiment, runs = logical_generations(folder, allow_incomplete=allow_incomplete)
-    whole_experiment = folder == experiment
-    output = (Path(output_folder).resolve() if output_folder is not None else
-              experiment.parent.parent / 'evaluations/deterministic_checks' / experiment.name)
-    if not whole_experiment and output_folder is None:
-        output /= runs[0]['root'].name
-    if output == experiment or experiment in output.parents:
-        raise ValueError('Evaluation output must be outside the source experiment folder.')
+    group_output = _group_output or folder == experiment
+    output = Path(output_folder).resolve() if output_folder is not None else None
+    if output is not None:
+        _validate_output_location(output, experiment, allow_evaluation_root=group_output)
     outputs = []
     for number, run in enumerate(runs, 1):
-        if progress and whole_experiment:
+        if progress and group_output:
             progress(f"Generation {number}/{len(runs)}: {run['root'].name}")
-        destination = output / run['root'].name if whole_experiment else output
+        if output is None:
+            destination = default_evaluation_folder(run['root'])
+        else:
+            destination = output / run['root'].name if group_output else output
         outputs.append(parse_generation(run['root'], destination, parser=parser, only_new=only_new,
                                         progress=progress, allow_incomplete=allow_incomplete, batch_size=batch_size, _run=run))
     return outputs

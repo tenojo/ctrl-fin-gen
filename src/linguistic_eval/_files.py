@@ -25,5 +25,9 @@ def write_json(path, value):
     write_text(path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
 
 
+def write_jsonl(path, rows):
+    write_text(path, ''.join(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n' for row in rows))
+
+
 def digest(value):
     return hashlib.sha256(value.encode('utf-8')).hexdigest()

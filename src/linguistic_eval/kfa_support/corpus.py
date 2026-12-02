@@ -7,18 +7,21 @@ Subcorpus manifests reuse those files rather than re-extracting their books.
 
 from collections import Counter
 import csv
+from hashlib import sha256
 import json
 from pathlib import Path
 
 from .._files import digest, read_json, read_jsonl, write_json
-from ..generation_sets import logical_generations, require_complete
+from ..cohorts import select_generated_cohort
+from ..generation_sets import require_complete
+from ..saved_parses import SavedParses
 from .conllu import read_sentences, sentence_blocks
 from .features import extract_features
 from .inventory import FEATURE_NAMES, feature_catalog
 from .parsebank import file_sha256
+from .references import GENRES, read_document_bytes, tcbc_sources as tcbc_sources, validate_tcbc_selection
 
 EXTRACTION_VERSION = '2'
-GENRES = {'whole': {1, 2, 3}, 'fiction': {1}, 'non-fiction': {2}, 'textbooks': {3}}
 
 
 def implementation_signature():
@@ -30,135 +33,42 @@ def implementation_signature():
     return {'version': EXTRACTION_VERSION, 'files': hashes, 'sha256': digest(json.dumps(hashes, sort_keys=True))}
 
 
-def tcbc_sources(folder, *, genre='whole', age_min=None, age_max=None):
-    folder = Path(folder).resolve()
-    genre = genre.lower()
-    if genre not in GENRES:
-        raise ValueError(f'Unknown genre: {genre}')
-    if age_min is not None and age_max is not None and age_min > age_max:
-        raise ValueError('Minimum age exceeds maximum age.')
-    paths = sorted(folder.glob('*.conllu'))
-    # Read standalone cleaner artifacts without importing its package. Legacy
-    # repair artifacts remain valid inputs; neither format can trigger cleaning.
-    profiles = [('cleaning_run.json', 'source_documents', 'cleaning_reports'),
-                ('repair_run.json', 'source_books', 'repair_reports')]
-    profiles = [profile for profile in profiles if (folder / profile[0]).is_file()]
-    if len(profiles) > 1:
-        raise ValueError('Ambiguous reference collection: both cleaning and legacy repair manifests exist.')
-    repair_path = folder / profiles[0][0] if profiles else None
-    repair = read_json(repair_path) if repair_path else None
-    if repair_path and not isinstance(repair, dict):
-        raise ValueError(f'Invalid reference provenance manifest: {repair_path.name}.')
-    if repair is not None:
-        if repair.get('status') not in {'finished', 'finished_with_failures'}:
-            raise ValueError(f'The cleaned collection is not finished; inspect {repair_path.name} first.')
-        indexed = repair.get('config', {}).get(profiles[0][1])
-        if not isinstance(indexed, dict):
-            raise ValueError(f'Missing source-document index in {repair_path.name}.')
-        if set(path.name for path in paths) != set(indexed):
-            raise ValueError('The cleaned collection does not contain exactly its indexed books.')
+def generated_sources(input_folder, *, parse_root=None, where=None, run_names=(), requested_controls=(),
+                      check_status=None, failed_controls=(), allow_incomplete=False):
+    """Resolve valid saved parses for the selected generated cohort."""
+    selections, summary = select_generated_cohort(
+        input_folder, parse_root=parse_root, where=where, run_names=run_names, requested_controls=requested_controls,
+        check_status=check_status, failed_controls=failed_controls, allow_incomplete=allow_incomplete,
+    )
     sources = []
-    for path in paths:
-        try:
-            _, age, register = path.stem.rsplit('_', 2)
-            age, register = int(age), int(register)
-        except ValueError as error:
-            raise ValueError(f'Expected ISBN_age_register filename: {path}') from error
-        if (register not in GENRES[genre] or (age_min is not None and age < age_min)
-                or (age_max is not None and age > age_max)):
-            continue
-        source = {'path': str(path), 'document_id': path.stem, 'book_id': path.stem,
-                  'age': age, 'register': register, 'kind': 'tcbc',
-                  'parser_provenance': 'Imported TCBC CoNLL-U; parser equivalence is not assumed.'}
-        if repair is not None:
-            report_path = folder / profiles[0][2] / (path.stem + '.json')
-            report = read_json(report_path)
-            if not isinstance(report, dict) or not {
-                    'output_sha256', 'source_sha256', 'counts', 'parser_provenance'} <= report.keys():
-                raise ValueError(f'Invalid reference provenance report: {report_path}')
-            if file_sha256(path) != report['output_sha256']:
-                raise ValueError(f'Repaired book differs from its recorded output: {path}')
-            source['repair_provenance'] = {
-                'run_sha256': file_sha256(repair_path), 'report_path': str(report_path),
-                'report_sha256': file_sha256(report_path), 'original_book_sha256': report['source_sha256'],
-                'counts': report['counts'], 'replacement_parsers': report['parser_provenance'],
-                'format': 'finnish-conllu-cleaner' if profiles[0][0] == 'cleaning_run.json' else 'legacy_repair',
-            }
-            source['parser_provenance'] = 'Mixed original/reparsed annotations; see repair_provenance and per-sentence repair report.'
-        sources.append(source)
-    if not sources:
-        raise ValueError(f'No TCBC books match this selection in {folder}.')
-    return sources
-
-
-def dotted_value(value, path):
-    for key in path.split('.'):
-        if isinstance(value, dict) and key in value:
-            value = value[key]
-        elif isinstance(value, list) and key.isdecimal() and int(key) < len(value):
-            value = value[int(key)]
-        else:
-            raise KeyError(path)
-    return value
-
-
-def generated_sources(input_folder, *, parse_root=None, where=None, allow_incomplete=False):
-    """Select one completed text per original request, including retry completions.
-
-    settings/conditions filters describe the logical original generation. Actual
-    retry execution settings are available under execution_settings for filters.
-    """
-    experiment, runs = logical_generations(input_folder, allow_incomplete=True)
-    parse_root = (Path(parse_root).resolve() if parse_root else
-                  experiment.parent.parent / 'evaluations/deterministic_checks' / experiment.name)
-    sources, skipped, filtered, duplicates = [], 0, 0, 0
-    for run in runs:
-        generation, manifest = run['root'], run['manifest']
-        skipped += run['index']['skipped_noncompleted']
-        duplicates += run['index']['duplicate_completed_results']
-        selected_rows = []
-        for entry in run['selected']:
-            request, result, source = entry['request'], entry['result'], entry['source']
-            conditions = request.get('conditions', manifest.get('condition', {}))
-            settings = request.get('settings', manifest.get('settings', {}))
-            execution_settings = source['manifest'].get('settings', {})
-            context = {'settings': settings, 'conditions': conditions, 'request': request,
-                       'result': result, 'execution_settings': execution_settings}
-            try:
-                selected = all(dotted_value(context, key) == expected for key, expected in (where or {}).items())
-            except KeyError:
-                selected = False
-            if selected:
-                selected_rows.append((entry, conditions, settings, execution_settings))
-            else:
-                filtered += 1
-        if not selected_rows:
-            continue
-        require_complete(run['index'], allow_incomplete=allow_incomplete)
-        index_path = parse_root / generation.name / 'constraints.json'
+    for run, run_folder, selected_rows in selections:
+        generation = run['root']
+        index_path = run_folder / 'constraints.json'
         if index_path.exists():
             index = read_json(index_path)
             require_complete(index, allow_incomplete=allow_incomplete)
             if (index.get('logical_generation') and {item['text_id'] for item in index['texts']}
                     != {item['text_id'] for item in run['selected']}):
                 raise ValueError('Logical generation selection changed; run linguistic-eval parse first.')
+        parses = SavedParses(run_folder)
+        metadata_checksum = 'parse_metadata_sha256' if parses.has_table else 'sidecar_sha256'
         for entry, conditions, settings, execution_settings in selected_rows:
             request, result, source = entry['request'], entry['result'], entry['source']
             request_id = result.get('request_id', result.get('sample_id'))
             attempt_id, text_id = result['attempt_id'], entry['text_id']
             if not isinstance(result.get('text'), str):
                 raise ValueError(f'Completed result has no text string: {generation.name}/{attempt_id}')
-            conllu = parse_root / generation.name / 'conllus' / (text_id + '.conllu')
-            sidecar_path = conllu.with_suffix('.json')
-            if not conllu.is_file() or not sidecar_path.is_file():
+            saved_parse = parses.read(text_id)
+            conllu = saved_parse.conllu_path
+            if not saved_parse.conllu_sha256 or not saved_parse.metadata_sha256:
                 raise ValueError(f'Missing saved parse for {generation.name}/{attempt_id}; run linguistic-eval parse first. Expected {conllu}')
-            sidecar = read_json(sidecar_path)
-            if (sidecar.get('status') != 'parsed' or sidecar.get('text_sha256') != digest(result.get('text', ''))
-                    or sidecar.get('conllu_sha256') != file_sha256(conllu)):
-                raise ValueError(f'Stale/failed parse: {conllu}; run linguistic-eval parse first.')
+            try:
+                sidecar = saved_parse.validated_metadata(result['text'])
+            except ValueError as exception:
+                raise ValueError(f'Stale/failed parse: {conllu}; run linguistic-eval parse first.') from exception
             sources.append({
                 'path': str(conllu), 'document_id': f'{generation.name}/{text_id}', 'book_id': None,
-                'kind': 'generations', 'experiment': experiment.name, 'generation': generation.name,
+                'kind': 'generations', 'experiment': summary['experiment'], 'generation': generation.name,
                 'source_generation': source['generation'],
                 'submission_id': result.get('submission_id', source['manifest'].get('submission_id')),
                 'execution_settings': execution_settings,
@@ -167,17 +77,14 @@ def generated_sources(input_folder, *, parse_root=None, where=None, allow_incomp
                 'repetition_index': result.get('repetition_index', request.get('repetition_index')),
                 'model': settings.get('model'), 'backend': settings.get('backend'),
                 'conditions': conditions, 'parser_provenance': sidecar.get('parser', {}),
-                'sidecar_sha256': file_sha256(sidecar_path),
+                metadata_checksum: saved_parse.metadata_sha256,
                 'manifest_sha256': file_sha256(generation / 'manifest.json'),
                 'source_manifest_sha256': source['manifest_sha256'],
                 'text_sha256': sidecar['text_sha256'],
             })
     if not sources:
-        raise ValueError('No completed generations match the requested selection.')
-    return sources, {'experiment': experiment.name, 'where': where or {},
-                     'skipped_noncompleted': skipped, 'excluded_duplicate_completed': duplicates,
-                     'selection_policy': 'first_completed_per_request',
-                     'filtered_completed': filtered, 'parse_root': str(parse_root)}
+        raise ValueError('No completed generations match the requested selection. Use --preview to see the counts.')
+    return sources, summary
 
 
 def add_totals(totals, audit):
@@ -186,9 +93,11 @@ def add_totals(totals, audit):
                 'units_with_root_tag_mismatches', 'units_with_multiple_roots'):
         totals[key] = totals.get(key, 0) + audit[key]
     for key in ('deprel_counts', 'morph_counts', 'upos_counts', 'root_pos_counts', 'lv_counts', 'parsebank_counts'):
-        if audit[key] is not None:
+        # A cached summary omits Parsebank counts when no index was used.
+        counts = audit.get(key) if key == 'parsebank_counts' else audit[key]
+        if counts is not None:
             counter = Counter(totals.get(key, {}))
-            counter.update(audit[key])
+            counter.update(counts)
             totals[key] = dict(counter)
 
 
@@ -208,10 +117,10 @@ def valid_cache(folder, key):
         return None
 
 
-def extract_document(source, folder, key, *, snippet_sentences, zipf_index, fused_forms, syllable_counter):
+def extract_document(source, folder, key, *, snippet_sentences, zipf_index, fused_forms, syllable_counter, content=None):
     """Write a document's vectors and their audit data. Summary is written last."""
     folder.mkdir(parents=True, exist_ok=True)
-    text = Path(source['path']).read_bytes().decode('utf-8')
+    text = (read_document_bytes(source) if content is None else content).decode('utf-8')
     if digest(text) != key['conllu_sha256']:
         raise ValueError(f'Input changed during extraction: {source["path"]}')
     totals, units = {}, 0
@@ -262,9 +171,17 @@ def extract_corpus(sources, output, *, cache_root, snippet_sentences=None, zipf_
         raise ValueError('Supply FinnSyllCounter or None; undeclared syllable engines cannot share this feature profile.')
     documents, totals, reused = [], {}, 0
     for i, source in enumerate(sources, 1):
+        content = None
+        if 'byte_span' in source:
+            content = read_document_bytes(source)
+            conllu_sha256 = sha256(content).hexdigest()
+            if conllu_sha256 != source['conllu_sha256']:
+                raise ValueError(f'Reference document changed during selection: {source["path"]}')
+        else:
+            conllu_sha256 = file_sha256(source['path'])
         key = {'source_path': source['path'], 'document_id': source['document_id'],
                'kind': source['kind'], 'book_id': source.get('book_id'),
-               'conllu_sha256': file_sha256(source['path']), 'implementation': code['sha256'],
+               'conllu_sha256': conllu_sha256, 'implementation': code['sha256'],
                'snippet_sentences': snippet_sentences, 'fused_forms': fused_forms,
                'parsebank': resource, 'syllable_policy': syllable_policy}
         cache_id = digest(json.dumps(key, sort_keys=True))
@@ -277,13 +194,13 @@ def extract_corpus(sources, output, *, cache_root, snippet_sentences=None, zipf_
             try:
                 summary = extract_document(source, folder, key, snippet_sentences=snippet_sentences,
                                            zipf_index=zipf_index, fused_forms=fused_forms,
-                                           syllable_counter=syllable_counter)
+                                           syllable_counter=syllable_counter, content=content)
             except ValueError as error:
                 raise ValueError(f'{source["path"]}: {error}') from error
         documents.append({**source, 'conllu_sha256': key['conllu_sha256'], 'cache': str(folder),
                           'units': summary['units'], 'artifact_sha256': summary['artifact_sha256']})
         # Cached totals have the same shape as the additive part of one audit.
-        add_totals(totals, {**summary['totals'], 'parsebank_counts': summary['totals'].get('parsebank_counts')})
+        add_totals(totals, summary['totals'])
         if progress:
             progress(f'{i}/{len(sources)} {source["document_id"]}: {"reused" if cached else "extracted"} {summary["units"]} units')
     manifest = {'schema_version': 1, 'kind': next(iter(kinds)), 'selection': selection or {},
@@ -300,16 +217,59 @@ def extract_corpus(sources, output, *, cache_root, snippet_sentences=None, zipf_
             'root_tag_mismatches': totals['root_tag_mismatches']}
 
 
-def load_corpus(path):
-    """Read cached CSV values; reject corrupt or mixed-schema artifacts."""
-    import numpy as np
-
+def read_corpus_manifest(path):
     manifest = read_json(path)
     if manifest.get('schema_version') != 1:
         raise ValueError('Unsupported corpus manifest schema.')
     identity = {key: value for key, value in manifest.items() if key != 'corpus_id'}
     if digest(json.dumps(identity, sort_keys=True)) != manifest.get('corpus_id'):
         raise ValueError('Corpus manifest checksum mismatch; re-extract the selection.')
+    return manifest
+
+
+def subset_tcbc_corpus(input_path, output, *, genre, age_min=None, age_max=None):
+    """Select books from an existing KFA manifest, reusing their saved features."""
+    validate_tcbc_selection(genre, age_min, age_max)
+    source = read_corpus_manifest(input_path)
+    if source['kind'] != 'tcbc':
+        raise ValueError('Expected a TCBC feature manifest.')
+    if Path(input_path).resolve() == Path(output).resolve():
+        raise ValueError('Write the subset to a new manifest path.')
+    selection = source['selection']
+    source_min, source_max = selection.get('age_min'), selection.get('age_max')
+    if (not GENRES[genre] <= GENRES[selection.get('genre', 'whole')]
+            or source_min is not None and (age_min is None or age_min < source_min)
+            or source_max is not None and (age_max is None or age_max > source_max)):
+        raise ValueError('The requested age and register range extends beyond the source manifest.')
+    documents, totals = [], {}
+    for document in source['documents']:
+        age, register = document['age'], document['register']
+        if (register not in GENRES[genre] or (age_min is not None and age < age_min)
+                or (age_max is not None and age > age_max)):
+            continue
+        summary_path = Path(document['cache']) / 'summary.json'
+        summary = read_json(summary_path)
+        if (summary['units'] != document['units'] or summary['artifact_sha256'] != document['artifact_sha256']
+                or summary['key']['conllu_sha256'] != document['conllu_sha256']):
+            raise ValueError(f'Cache summary differs from the source manifest: {summary_path}')
+        documents.append(document)
+        add_totals(totals, summary['totals'])
+    if not documents:
+        raise ValueError('No TCBC books match this selection in the source manifest.')
+    manifest = {key: value for key, value in source.items() if key != 'corpus_id'}
+    manifest.update(selection=dict(genre=genre, age_min=age_min, age_max=age_max, subset_of=source['corpus_id']),
+                    documents=documents, totals=totals, units=sum(book['units'] for book in documents))
+    manifest['corpus_id'] = digest(json.dumps(manifest, sort_keys=True))
+    write_json(output, manifest)
+    return {'manifest': str(Path(output).resolve()), 'documents': len(documents),
+            'units': manifest['units'], 'corpus_id': manifest['corpus_id']}
+
+
+def load_corpus(path, *, include_unit_ids=False):
+    """Read checked feature caches, optionally returning unit IDs after book IDs."""
+    import numpy as np
+
+    manifest = read_corpus_manifest(path)
     names = manifest['feature_names']
     arrays, unit_ids, book_ids = [], [], []
     for document in manifest['documents']:
@@ -334,4 +294,5 @@ def load_corpus(path):
     matrix = np.concatenate(arrays)
     if np.isinf(matrix).any() or len(set(unit_ids)) != len(unit_ids):
         raise ValueError('Non-finite values or duplicate unit IDs in feature cache.')
-    return manifest, matrix, book_ids
+    result = manifest, matrix, book_ids
+    return (*result, unit_ids) if include_unit_ids else result

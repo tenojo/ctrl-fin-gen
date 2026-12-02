@@ -46,27 +46,26 @@ class BulkRetryTests(WorkspaceTest):
         rows = [row for row in read_jsonl(path) if row['request_id'] != key]
         path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
-    def test_preview_automatically_counts_invalid_requests_and_writes_nothing(self):
+    def test_preview_counts_selected_outcomes_without_provider_calls_or_writes(self):
+        self.remove_result('sample_000002')
         before = {str(path): content_hash(path) for path in self.root.rglob('*') if path.is_file()}
         with patch('ctrl_fin_gen.generation.create_provider', side_effect=AssertionError('No API')):
-            result = self.automatic()
-        self.assertEqual(result['request_count'], 4)
-        summary = result['experiments'][0]
-        self.assertEqual(summary['generation'], 'batch_retry_001')
-        self.assertEqual(summary['counts'], {'completed': 1, 'invalid': 4, 'unknown': 0, 'pending': 0})
-        self.assertEqual(summary['settings']['mode'], 'stream')
-        self.assertEqual(summary['settings']['provider_options'], {'reasoning_effort': 'none'})
+            for invalid, unknown, expected in (
+                (True, False, {'invalid': 3}),
+                (False, True, {'unknown': 1}),
+                (True, True, {'invalid': 3, 'unknown': 1}),
+            ):
+                with self.subTest(invalid=invalid, unknown=unknown):
+                    result = self.automatic(invalid=invalid, unknown=unknown)
+                    self.assertEqual(result['request_count'], sum(expected.values()))
+                    summary = result['experiments'][0]
+                    selected = {key: count for key, count in summary['selected_counts'].items() if count}
+                    self.assertEqual(selected, expected)
+                    self.assertEqual(summary['generation'], 'batch_retry_001')
+                    self.assertEqual(summary['counts'], {'completed': 1, 'invalid': 3, 'unknown': 1, 'pending': 0})
+                    self.assertEqual(summary['settings']['mode'], 'stream')
+                    self.assertEqual(summary['settings']['provider_options'], {'reasoning_effort': 'none'})
         self.assertEqual(before, {str(path): content_hash(path) for path in self.root.rglob('*') if path.is_file()})
-
-    def test_unknown_only_invalid_only_and_combined_flags(self):
-        self.remove_result('sample_000002')
-        invalid = self.automatic()
-        unknown = self.automatic(invalid=False, unknown=True)
-        both = self.automatic(unknown=True)
-        self.assertEqual(invalid['request_count'], 3)
-        self.assertEqual(unknown['request_count'], 1)
-        self.assertEqual(both['request_count'], 4)
-        self.assertEqual(both['experiments'][0]['selected_counts'], {'unknown': 1, 'invalid': 3})
 
     def test_successful_retries_are_skipped_on_the_next_invocation(self):
         original = {p.name: content_hash(p) for p in self.source.iterdir() if p.is_file()}

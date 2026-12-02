@@ -18,7 +18,6 @@ remain in `src/linguistic_eval/`; notebook UI and analysis do not.
 | `kfa.py` | Generated-setting comparisons against same-length l0_f0, joint/independent prompt bootstrap |
 | `feature_links.py` | Approved linguistic links, four colours, request exposure, lexical POS loading and category filtering; no contrast links |
 | `data.py` | Read-only evaluation loading, frozen provenance checks, full KFA extraction in memory, supporting summaries |
-| `legacy_views.py` | Earlier dependency-free HTML/SVG views, including the original GLUE implementation |
 
 The former `linguistic_eval.constraint_reporting`, `constraint_plots` and
 `report_views` modules have been moved here, without compatibility wrappers in

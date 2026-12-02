@@ -80,18 +80,6 @@ effective values. Changing either flag invalidates `--only-new` parse reuse,
 including when reverting to defaults. Larger sizes increase memory requirements
 and may change annotations; this example is not a measured throughput optimum.
 
-```bash
-srun python -m linguistic_eval benchmark --device cuda \
-  --input-folder experiments/EXPERIMENT --limit 32 --batch-sizes 1 4 8 \
-  --output build/parsing_benchmark_gpu.json
-```
-
-The benchmark performs real inference on saved texts without creating evaluation
-artifacts. It separates startup and warm-up from measured inference and reports
-throughput, errors, fallbacks, and annotation differences against the first setting.
-The optional output path must be new. See the
-[parsing guide](../README.md#faster-parsing) for CPU comparisons and cache behavior.
-
 The model is loaded once per worker, inference mode stays enabled, and upstream
 Trankit uses FP16 on GPU. Seeds/deterministic algorithms are retained, but
 CPU/GPU, cross-version, and cross-batch-size predictions are not guaranteed

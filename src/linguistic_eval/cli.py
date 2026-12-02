@@ -32,8 +32,6 @@ def run_command(args):
         from .trankit_support.parallel import TrankitParserPool
         backend = TrankitParserPool
         options['workers'] = args.workers
-    if args.command == 'benchmark' and args.output is not None and args.output.exists():
-        raise ValueError('Choose a new benchmark output path; existing reports are not overwritten.')
     # Construction is lazy: --only-new does not load a model when every parse exists.
     with backend(python=args.python, cache_dir=args.cache_dir, threads=args.threads,
                  device=args.device, **options) as parser:
@@ -42,14 +40,6 @@ def run_command(args):
             return parse_folder(args.input_folder, args.output_folder, parser=parser,
                                 only_new=args.only_new, progress=stderr_progress,
                                 allow_incomplete=args.allow_incomplete, batch_size=args.batch_size)
-        if args.command == 'benchmark':
-            from .parsing_benchmark import benchmark_parsing
-            result = benchmark_parsing(args.input_folder, parser=parser, batch_sizes=args.batch_sizes,
-                                       limit=args.limit, progress=stderr_progress)
-            if args.output is not None:
-                from ._files import write_json
-                write_json(args.output, result)
-            return result
         text = args.text if args.text is not None else (
             args.input.read_text(encoding='utf-8') if args.input else sys.stdin.read())
         document = str(args.input) if args.input else ('inline text' if args.text is not None else 'stdin')
@@ -77,8 +67,6 @@ def main(argv=None):
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         summaries = result if isinstance(result, list) else [result]
-        if args.command == 'benchmark':
-            return int(any(row['failed_inputs'] for row in result['measurements']))
         return int(any(row.get('errors', 0) for row in summaries))
     except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
         print(f'Evaluation failed: {error}', file=sys.stderr)

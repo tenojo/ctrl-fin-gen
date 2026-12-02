@@ -7,7 +7,7 @@ Trankit process; no model instance or protocol pipe is shared between threads.
 from concurrent.futures import ThreadPoolExecutor
 from math import ceil
 import os
-from threading import Barrier, Lock, local
+from threading import Lock, local
 
 from ..parsing_batches import parse_batch
 from .nlp import TrankitParser
@@ -68,16 +68,6 @@ class TrankitParserPool:
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix='trankit')
         return self._executor
-
-    def start(self):
-        # Force every executor thread to participate, even if start() is quick.
-        # A benchmark must account for all model startup before timing inference.
-        barrier = Barrier(self.workers)
-        def start_worker(_):
-            barrier.wait()
-            self._client().start()
-        list(self._pool().map(start_worker, range(self.workers)))
-        return self
 
     def parse(self, text):
         return self._pool().submit(lambda: self._client().parse(text)).result()

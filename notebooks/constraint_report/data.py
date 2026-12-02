@@ -6,16 +6,16 @@ change in the relaxed view. Percentages explicitly identify their denominators.
 """
 
 from collections import Counter, defaultdict
-from itertools import combinations
 import json
 from math import sqrt
 from pathlib import Path
 import statistics as stats
 
 from linguistic_eval._files import digest, read_json
-from linguistic_eval.feature_extractor import EXTRACTOR_VERSION, extract_features
+from linguistic_eval.feature_extractor import MEASUREMENTS_FILE, SavedMeasurements, extract_features
 from linguistic_eval.parser_checks import check_constraints
 from linguistic_eval.parser_process import PARSING_VERSION
+from linguistic_eval.saved_parses import SavedParses
 from linguistic_eval.kfa_support.features import mattr
 from linguistic_eval.kfa_support.inventory import feature_catalog
 
@@ -123,6 +123,8 @@ def load_evaluations(root, *, experiment_prefix='pilot_actual', generation='luna
                                 ('lemma_sampling_id', 'lemma_selection_id', 'feature_sampling_id', 'feature_selection_id'))
         source_counts = Counter()
         parser_variants = Counter()
+        parses = SavedParses(path.parent)
+        measurements = SavedMeasurements(path.parent / MEASUREMENTS_FILE, legacy_folder=path.parent / 'feature_analysis')
         for entry in entries:
             text_id = entry['text_id']
             if len(text_id) != 24 or any(c not in '0123456789abcdef' for c in text_id):
@@ -139,30 +141,23 @@ def load_evaluations(root, *, experiment_prefix='pilot_actual', generation='luna
             text = entry['text']
             record.update(characters=len(text), characters_no_whitespace=sum(not c.isspace() for c in text))
             try:
-                sidecar = read_json(Path(record['source_path']).with_suffix('.json'))
-                if sidecar.get('status') != 'parsed':
-                    raise ValueError(sidecar.get('error', 'Parser did not produce an analysis.'))
+                metadata = parses.metadata(text_id)
+                if metadata.get('status') != 'parsed':
+                    raise ValueError(metadata.get('error', 'Parser did not produce an analysis.'))
                 conllu = Path(record['source_path']).read_text(encoding='utf-8')
                 fingerprint = digest(conllu)
-                if (sidecar.get('parsing_version') != PARSING_VERSION or sidecar.get('conllu_sha256') != fingerprint
-                        or sidecar.get('text_sha256') != digest(text) or entry['text_sha256'] != digest(text)):
+                if (metadata.get('parsing_version') != PARSING_VERSION or metadata.get('conllu_sha256') != fingerprint
+                        or metadata.get('text_sha256') != digest(text) or entry['text_sha256'] != digest(text)):
                     raise ValueError('Stale or modified parse/source; rerun the parsing workflow explicitly.')
                 record['parsed'] = True
-                policy = {'execution': sidecar.get('execution'),
-                          'packages': sidecar.get('parser', {}).get('packages'),
-                          'resources': sidecar.get('parser', {}).get('resources'),
-                          'tokenization_policy': sidecar.get('parser', {}).get('tokenization_policy')}
+                parser = metadata.get('parser', {})
+                policy = {'execution': metadata.get('execution'), 'packages': parser.get('packages'),
+                          'resources': parser.get('resources'), 'tokenization_policy': parser.get('tokenization_policy')}
                 profile_id = digest(json.dumps(policy, sort_keys=True))[:12]
                 parser_variants[profile_id] += 1
                 parser_profiles[profile_id] = policy
-                cache = path.parent / 'feature_analysis' / (text_id + '.json')
-                try:
-                    saved = read_json(cache) if cache.is_file() else {}
-                except (OSError, ValueError):
-                    saved = {}
-                    source_counts['invalid_feature_cache_ignored'] += 1
-                if (saved.get('status') == 'extracted' and saved.get('conllu_sha256') == fingerprint
-                        and saved.get('extractor_version') == EXTRACTOR_VERSION and isinstance(saved.get('features'),dict)):
+                saved = measurements.reusable(text_id, fingerprint)
+                if saved is not None:
                     features = saved['features']
                     source_counts['saved_features'] += 1
                 else:
@@ -256,12 +251,9 @@ def apply_tolerance(records, n=1):
         checks = row['checks']
         strict = row['analysis_ok'] and all(c['status'] == 'passed' for c in checks)
         relaxed_checks = tolerant_checks(checks, n)
-        non_sentence = [c['status'] == 'passed' for c in checks
-                        if not (c['group'] == 'length_constraints' and c['feature'] == 'number_of_sentences')]
         failed = tuple(sorted({c['group'] + ':' + c['feature'] for c in checks if c['status'] != 'passed'}))
         result.append({**row, 'strict_pass': bool(strict),
                        'relaxed_pass': row['analysis_ok'] and all(c['status'] == 'passed' for c in relaxed_checks),
-                       'non_sentence_pass': row['analysis_ok'] and all(non_sentence),
                        'failure_pattern': failed if row['analysis_ok'] else ('analysis_error',)})
     return result
 
@@ -274,26 +266,6 @@ def wilson(successes, total):
     center = (p+z*z/(2*total))/denominator
     half = z*sqrt(p*(1-p)/total+z*z/(4*total*total))/denominator
     return 100*max(0, center-half), 100*min(1, center+half)
-
-
-def setting_summary(records, coverage):
-    grouped = defaultdict(list)
-    for row in records:
-        grouped[row['setting']].append(row)
-    result = []
-    for cell in coverage:
-        rows = grouped[cell['setting']]
-        strict, relaxed = sum(r['strict_pass'] for r in rows), sum(r['relaxed_pass'] for r in rows)
-        n, valid = cell['planned'], cell['usable']
-        low, high = wilson(strict, n)
-        rlow, rhigh = wilson(relaxed, n)
-        result.append({**cell, 'analysis_errors': len(rows)-valid, 'strict_pass': strict, 'relaxed_pass': relaxed,
-                       'rescued': relaxed-strict, 'strict_pct': 100*strict/n if n else None,
-                       'relaxed_pct': 100*relaxed/n if n else None,
-                       'strict_pct_of_usable': 100*strict/valid if valid else None,
-                       'relaxed_pct_of_usable': 100*relaxed/valid if valid else None,
-                       'strict_ci_low': low, 'strict_ci_high': high, 'relaxed_ci_low': rlow, 'relaxed_ci_high': rhigh})
-    return sorted(result, key=lambda r: (r['generation'], r['target_sentences'], r['lemma_count'], r['feature_count']))
 
 
 def constraint_summary(records):
@@ -311,22 +283,6 @@ def constraint_summary(records):
 def failure_patterns(records):
     counts = Counter((r['setting'], r['failure_pattern']) for r in records if not r['strict_pass'])
     return [{'setting': s, 'failures': ', '.join(p), 'texts': n} for (s, p), n in counts.most_common()]
-
-
-def group_summary(records):
-    totals=defaultdict(Counter)
-    for row in records:
-        groups=defaultdict(list)
-        for check in row['checks']:
-            groups[check['group']].append(check)
-        for group, checks in groups.items():
-            total=totals[row['setting'],group]
-            total['requested_texts']+=1
-            total['passed_texts']+=all(c['status']=='passed' for c in checks)
-            total['unavailable_texts']+=any(c['status'] not in ('passed','failed') for c in checks)
-    return [{'setting':setting,'group':group,**counts,
-             'pass_pct':100*counts['passed_texts']/counts['requested_texts']}
-            for (setting,group),counts in sorted(totals.items())]
 
 
 def feature_combinations(records):
@@ -360,46 +316,6 @@ def describe(records, metrics=METRICS, *, linguistic=False):
     return result
 
 
-def contrasts(summaries, varying='lemma_count', metrics=('strict_pct', 'relaxed_pct')):
-    if varying not in FACTORS:
-        raise ValueError('Unknown varying factor.')
-    fixed = [k for k in FACTORS if k != varying] + ['generation']
-    groups = defaultdict(list)
-    for row in summaries:
-        groups[tuple(row[k] for k in fixed)].append(row)
-    result = []
-    for key, rows in groups.items():
-        for a, b in combinations(sorted(rows, key=lambda r:r[varying]), 2):
-            for metric in metrics:
-                left, right = a.get(metric), b.get(metric)
-                result.append({**dict(zip(fixed,key)), 'varying': varying, 'from': a[varying], 'to': b[varying],
-                               'metric': metric, 'difference': right-left if left is not None and right is not None else None,
-                               'from_setting': a['setting'], 'to_setting': b['setting']})
-    return result
-
-
-def interactions(summaries, first='lemma_count', second='feature_count', metric='strict_pct'):
-    if first not in FACTORS or second not in FACTORS or first == second:
-        raise ValueError('Choose two distinct control factors.')
-    fixed = [k for k in FACTORS if k not in (first,second)] + ['generation']
-    groups = defaultdict(dict)
-    for row in summaries:
-        groups[tuple(row[k] for k in fixed)][row[first],row[second]] = row
-    result=[]
-    for key, cells in groups.items():
-        aa,bb=sorted({a for a,b in cells}),sorted({b for a,b in cells})
-        for a0,a1 in zip(aa,aa[1:]):
-            for b0,b1 in zip(bb,bb[1:]):
-                keys=[(a0,b0),(a1,b0),(a0,b1),(a1,b1)]
-                if not all(k in cells and cells[k].get(metric) is not None for k in keys):
-                    continue
-                v00,v10,v01,v11=[cells[k][metric] for k in keys]
-                result.append({**dict(zip(fixed,key)), 'first': first, 'first_step':f'{a0}→{a1}',
-                               'second':second, 'second_step':f'{b0}→{b1}', 'metric':metric,
-                               'difference_in_differences_pp':(v11-v01)-(v10-v00)})
-    return result
-
-
 def _ranks(values):
     ordered = sorted(range(len(values)), key=values.__getitem__)
     ranks = [0.0]*len(values)
@@ -424,46 +340,3 @@ def spearman(x,y):
     numerator=sum((v-ma)*(w-mb) for v,w in zip(a,b))
     denominator=sqrt(sum((v-ma)**2 for v in a)*sum((w-mb)**2 for w in b))
     return max(-1.0,min(1.0,numerator/denominator))
-
-
-def feature_correlations(records, features=BASIC_FEATURES, varying='lemma_count'):
-    if varying not in FACTORS:
-        raise ValueError('Unknown varying factor.')
-    fixed=[k for k in FACTORS if k!=varying]+['generation']
-    groups=defaultdict(list)
-    for row in records:
-        groups[tuple(row[k] for k in fixed)].append(row)
-    result=[]
-    for key, rows in groups.items():
-        for feature in features:
-            pairs=[(r[varying],r['linguistic'].get(feature)) for r in rows if r['linguistic'].get(feature) is not None]
-            x,y=zip(*pairs) if pairs else ([],[])
-            rho=spearman(x,y)
-            result.append({**dict(zip(fixed,key)), 'varying':varying,'feature':feature,'n':len(pairs),
-                           'missing':len(rows)-len(pairs),'levels':len(set(x)), 'spearman_rho':rho,
-                           'note':None if rho is not None else 'Insufficient variation or valid observations.'})
-    return sorted(result,key=lambda r:abs(r['spearman_rho']) if r['spearman_rho'] is not None else -1,reverse=True)
-
-
-def paired_length_comparison(records):
-    groups=defaultdict(dict)
-    for row in records:
-        if row['pairing_key'] is None:
-            continue
-        key=(row['generation'],row['lemma_count'],row['feature_count'],row['pairing_key'])
-        if row['target_sentences'] in groups[key]:
-            raise ValueError('Duplicate verified sampling assignment within a length setting.')
-        groups[key][row['target_sentences']]=row
-    matched=defaultdict(list)
-    for (generation,l,f,_),rows in groups.items():
-        for a,b in combinations(sorted(rows),2):
-            matched[generation,l,f,a,b].append((rows[a],rows[b]))
-    result=[]
-    for (g,l,f,a,b),pairs in sorted(matched.items()):
-        valid=[(x,y) for x,y in pairs if x['analysis_ok'] and y['analysis_ok']]
-        result.append({'generation':g,'lemma_count':l,'feature_count':f,'from_sentences':a,'to_sentences':b,
-                       'available_sampling_pairs':len(pairs),'verified_pairs':len(valid),
-                       'excluded_unusable_pairs':len(pairs)-len(valid),
-                       'strict_difference_pp':100*stats.mean(int(y['strict_pass'])-int(x['strict_pass']) for x,y in valid) if valid else None,
-                       'relaxed_difference_pp':100*stats.mean(int(y['relaxed_pass'])-int(x['relaxed_pass']) for x,y in valid) if valid else None})
-    return result

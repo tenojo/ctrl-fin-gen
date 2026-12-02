@@ -1,15 +1,15 @@
 # Parser-based deterministic checks
 
 This package consumes saved generation files without importing `ctrl_fin_gen`.
-The three stages run independently. Generation itself never calls evaluation.
+Constraint checking follows parsing and handles its own measurements.
 
 | Module | Responsibility |
 | --- | --- |
 | `generation_sets.py` | Resolve original runs and retry lineage, require completion, select one text per original request |
 | `parser_process.py` | Parse the logical generation, preserve source provenance, save constraints and CoNLL-U |
-| `parsing_batches.py`, `parsing_benchmark.py` | Dispatch ordered text batches with per-text errors; measure throughput and annotation differences |
-| `feature_extractor.py` | Read CoNLL-U and measure lemma, morphological-feature, dependency-relation, POS, and length counts |
-| `parser_checks.py` | Compare measurements with per-text targets and write satisfaction reports |
+| `parsing_batches.py` | Dispatch ordered text batches with per-text errors and individual fallback |
+| `feature_extractor.py` | Compute and cache deterministic lemma, tag, dependency, and length counts |
+| `parser_checks.py` | Validate saved parses, obtain the counts, and compare them with frozen per-text targets |
 | `trankit_support/` | Configure the offline Trankit-large/Finnish-TDT backend |
 | `args.py`, `cli.py` | Arguments, dispatch, and short stage summaries |
 
@@ -20,9 +20,10 @@ once with `python3.11 scripts/setup_trankit.py`. From the repository root:
 
 ```bash
 linguistic-eval parse --input-folder experiments/science_pilot
-linguistic-eval extract --input evaluations/deterministic_checks/science_pilot
-linguistic-eval check --input evaluations/deterministic_checks/science_pilot
+linguistic-eval check --input experiments/science_pilot
 ```
+
+Use `extract` to precompute the deterministic counts if needed.
 
 CPU is the default. For NVIDIA GPUs, generation parsing commands accept
 `--device cuda`; the Python API accepts `TrankitParser(device='cuda')`.
@@ -33,9 +34,10 @@ CUDA is unavailable. The GPU environment has not yet been verified on Roihu.
 Parsing reports the current generation/text or input filename, selected device,
 CPU thread count, elapsed time, and completed-text counts to stderr, flushed for Slurm logs.
 JSON/CoNLL-U on stdout stays machine-readable. The first parse includes model
-startup; one large `parse-text` call reports its beginning and completion, not
-sentence-level updates while Trankit is running. Programmatic `parse_folder`,
-`parse_experiment`, and `parse_generation` accept an optional `progress` callback.
+startup. The `parse-text` command reports its beginning and completion.
+Programmatic `parse_folder` and `parse_generation` accept a `progress` callback.
+The `parse_experiment` wrapper delegates to `parse_folder` and groups output by
+original run name.
 
 `python -m linguistic_eval` is equivalent to `linguistic-eval`.
 
@@ -69,7 +71,7 @@ These values are the effective DataLoader sizes. The worker accounts for Trankit
 large-model division by two/three, without modifying the installed library or
 global lookup tables. Omitting either option retains that stage's upstream default
 (on CPU, the large-model defaults are 1 tokenizer window and 4 tagging sentences).
-The flags also work with `parse-text`, `benchmark`, and CPU workers.
+The flags also work with `parse-text` and CPU workers.
 
 For the HPC passage workflow, an initial larger-neural-batch configuration is:
 
@@ -109,7 +111,7 @@ CUDA's unused cached memory is released before that fallback.
 Only texts needing parsing enter the queue. A group holds at most
 `batch_size * workers` texts, and a smaller final group is processed too. Each
 result is saved separately by the coordinator in request order, preserving original
-and retry provenance. Sidecars record the requested execution settings, actual
+and retry provenance. Parse metadata records the requested execution settings, actual
 group membership, and batch/fallback details. Progress and summaries include batch
 and worker counts. `--only-new` can reuse saved successful results after interruption;
 an unfinished group must be processed again. Avoid concurrent commands writing
@@ -127,28 +129,6 @@ CTRL_FIN_GEN_TRANKIT_DEVICE=cuda PARSER_BATCH_SIZE=64 \
   PARSER_TOKENIZER_BATCH_SIZE=12 PARSER_TAGGER_BATCH_SIZE=32 \
   bash condition_checks_pilot_actual.sh
 ```
-
-### Measure settings on your hardware
-
-The benchmark uses a limited selection of saved, complete logical-generation texts.
-It makes no generation requests and creates no evaluation artifacts. It does load
-and run the parser, so run it only when ready to use the allocated CPU/GPU resources:
-
-```bash
-linguistic-eval benchmark --input-folder experiments/science_pilot \
-  --device cuda --limit 32 --batch-sizes 1 4 8 \
-  --output build/parsing_benchmark_gpu.json
-```
-
-For CPU comparisons, run with different `--workers` values and the same total
-`--threads` budget, sample limit, and input. Model startup is timed separately;
-each batch-size setting is warmed up before timing. JSON reports texts/second,
-per-text errors, fallback counts, and CoNLL-U hash differences against the first
-setting (use batch size 1 first). `--output` is optional and refuses an existing
-path. Batched numerical computation can change annotations even with deterministic
-settings; inspect differences before choosing the experiment-wide configuration.
-No hardware speedup or real-model batch equivalence is established by the offline
-test suite.
 
 ## Logical generations and retries
 
@@ -178,22 +158,25 @@ logical generation. A retry-folder input also resolves to its original generatio
 Detection uses `X/template/template.json`; no filename convention identifies retries.
 Unrelated model-comparison runs remain separate sets.
 
-The default output is `evaluations/deterministic_checks/X/Y/`, where Y is the
-**original generation name**. Retry texts share its constraints index, CoNLL-U
-folder, feature analysis, and satisfaction report. There is no additional retry
-evaluation folder. Experiment-scope output has one subfolder per independent
-original generation. `parse --output-folder PATH` overrides the output root at
-the selected scope: experiment input writes `PATH/Y/`; a generation input writes
-in PATH. Source generation files are never modified.
+The default for a new evaluation is `experiments/X/evaluations/Y/`, where Y is
+the **original generation name**. Retry texts share its constraints index,
+CoNLL-U folder, feature analysis, and satisfaction report. When a run already
+has saved parses in `evaluations/deterministic_checks/X/Y/`, it continues in
+that folder. If both locations exist, the experiment-local evaluation takes
+priority. The choice is made for each original run.
+
+With `parse --output-folder PATH`, experiment input writes to `PATH/Y/` and
+generation input writes to `PATH`. Within the source experiment, put overrides
+under `evaluations/` to keep templates and generations protected. For an
+evaluation saved at a custom path, pass that path to `extract` and `check`.
 
 ```text
 Y/
     constraints.json
+    parses.jsonl
     conllus/
         <text_id>.conllu
-        <text_id>.json
-    feature_analysis/
-        <text_id>.json
+    measurements.jsonl
     constraint_satisfaction.jsonl
 ```
 
@@ -206,7 +189,10 @@ Use the saved request's conditions, including its sampled lemma list; never
 reconstruct targets from the current experiment template. The older prototype's
 `sample_id`/manifest-condition format is also supported. Stable text IDs are
 hashes of request/attempt IDs and are used only as filenames and join keys.
-CoNLL-U sidecars record parser/resource provenance, hashes, and parse status/errors.
+`parses.jsonl` has one row per selected `text_id`, in original request order.
+It records parse status, errors, checksums, and parser and retry provenance.
+When a table exists it is the source of parse metadata for that run. Older
+evaluations without a table still load their `conllus/<text_id>.json` sidecars.
 New parser outputs also include `# newdoc id`, `# sent_id`, and `# text` comments.
 Saved-generation document IDs use the stable `text_id`; sentence IDs append a
 one-based, four-digit number, such as `<text_id>-0001`. Standalone `parse-text`
@@ -233,13 +219,12 @@ command validates saved hashes and aligns surface FORMs with the original text
 in `constraints.json`; it respects multiword tokens and skips empty nodes rather
 than guessing punctuation spacing. Any alignment failure stops the export.
 Original files stay unchanged. Copies retain parser/execution/request provenance,
-update the CoNLL-U hashes in sidecars, and record the source hashes and export
+update the CoNLL-U hashes in `parses.jsonl`, and record the source hashes and export
 policy. Recorded parser errors remain errors.
 
-Only the constraints index, parsed files, and parse sidecars are copied. Existing
-feature/check caches are not copied because their file hashes would be stale;
-run `extract` and `check` on the exported generation or experiment folder when
-needed. These stages and the metadata export require no model environment.
+The export writes the constraints index, parsed files, and parse table. Run
+`check` on the exported generation or experiment folder to produce measurements
+and reports for that copy. Checking and metadata export run without a model.
 
 The Finnish backend enforces whitespace boundaries before POS/dependency tagging
 and lemmatization. If its tokenizer fuses several written words into one word
@@ -247,19 +232,26 @@ token, the components receive fresh predictions. Sentence boundaries, source
 spans, and existing multi-word-token expansions are preserved. Sidecars record
 the policy and any repaired forms; no word-specific exceptions are used.
 
-`extract --input` accepts the logical generation evaluation folder, its
-`conllus/` folder, or the experiment evaluation root. Experiment input processes
-all its logical generations automatically. Each generation's default output is
-its sibling `feature_analysis/`; `--output-folder` overrides this, using one
-subfolder per generation for experiment scope. Extraction follows the selected
-text index rather than including unreferenced CoNLL-U files. No model is loaded.
+`check --input` accepts an experiment, a saved generation or an evaluation
+folder. It validates each parse against the saved text and uses a measurement
+record when its CoNLL-U checksum and extractor version match. Otherwise, it
+measures the current parse. The resulting `measurements.jsonl` contains
+deterministic counts keyed by `text_id`. The `constraint_satisfaction.jsonl`
+report retains the source submission, run and attempt IDs. Parser failures and
+stale parses produce unavailable results. Existing `feature_analysis/` files
+are still eligible for reuse.
 
-`check --input` accepts a logical generation evaluation folder or the experiment
-evaluation root. It finds each generation's `constraints.json` and
-`feature_analysis/`, writing one combined `constraint_satisfaction.jsonl` under
-the original generation name. Per-text results retain the source submission/run
-and attempt IDs. `--constraints`, `--feature-analysis`, and `--output` overrides
-apply to a single generation.
+Pass a single run's evaluation folder when using `--constraints`,
+`--feature-analysis` or `--output`. `--feature-analysis` can supply a table or
+a directory containing a table or older per-text count files. `--output`
+writes only the report at the requested path and can reuse measurements in place.
+
+The optional `extract --input` accepts the same inputs as `check` as well as a
+`conllus/` subfolder. For an indexed logical run it writes `measurements.jsonl`
+in the run's evaluation folder. An `--output-folder` override moves that table
+to the specified directory. At experiment scope it uses one subfolder per
+generation. For standalone CoNLL-U without a run index, `extract` writes its
+per-file JSON results in `feature_analysis/` or the requested output folder.
 
 Old separately parsed retry folders are not processed as independent generations
 when their consolidated parent index exists. A direct old retry evaluation input
@@ -306,12 +298,19 @@ check itself ran successfully.
 
 ## Replacement and incremental runs
 
-All three stages replace their own corresponding entries by default. JSONL
-reports are rewritten, not appended, so reruns do not create duplicate lines.
-Add `--only-new` to reuse successful entries with unchanged inputs. Valid parses
+`check` reuses valid measurements by default. Add `--only-new` to reuse existing
+reports with matching inputs. An explicit `extract` recomputes counts by
+default and supports `--only-new` to reuse compatible measurements. The first
+check with the current checker version refreshes reports from older versions.
+Run tables are rewritten with one row per text ID. With `parse --only-new`, valid parses
 in older separate retry folders can also be reused into the consolidated folder,
-leaving those older artifacts intact. A new retry completion adds its text without
-reparsing unchanged original texts. Changed text, CoNLL-U, constraints, or processing
+leaving those older artifacts intact. When an older evaluation is parsed again,
+reusable sidecar metadata is included in the new table. The first check after
+that conversion refreshes the report using the table. During parsing, completed
+rows are checkpointed in `parses.jsonl.partial` for `--only-new` to recover after
+an interruption. A finished parse publishes the table and removes the checkpoint.
+A new retry completion adds its text without reparsing unchanged original texts.
+Changed text, CoNLL-U, constraints, or processing
 versions are recomputed at the appropriate stage. Unchanged saved parses can be
 reused without loading Trankit, which is useful for whole experiments.
 Changing `--batch-size`, `--tokenizer-batch-size`, or `--tagger-batch-size` also
@@ -321,15 +320,10 @@ these options are treated as passage batch size 1 and no neural overrides.
 Changing worker/thread counts alone reuses successful parses with the same batch
 size; their historical execution metadata is retained. To replace annotations
 after changing devices, models, or other execution settings, omit `--only-new`.
-Parser/extraction errors are retried. If results are removed or cease being
-completed, their previously indexed parse files and report rows are removed.
-Unreferenced feature files may remain but are not included in reports.
-
-Run stages in order after changing inputs. `check` verifies the analysis hashes
-and reports stale/missing analysis rather than using it. To apply a different
-parser/model to existing texts, use the default replacement mode. These commands
-are for sequential use; concurrent writers to the same evaluation folder are
-not supported.
+Parser and measurement errors are retried. If results are removed or cease
+being completed, rerunning the workflow removes their previously indexed parse
+files and their rows in the measurement table and report. Run commands that
+write to the same evaluation folder sequentially.
 
 ## Inspect one text or use Python
 
@@ -341,7 +335,6 @@ linguistic-eval parse-text --input Finnish.txt --format conllu
 ```python
 from linguistic_eval.trankit_support import TrankitParser
 from linguistic_eval.parser_process import parse_folder
-from linguistic_eval.feature_extractor import extract_folder
 from linguistic_eval.parser_checks import check_folder
 
 with TrankitParser() as parser:
@@ -349,7 +342,6 @@ with TrankitParser() as parser:
 
 for output in outputs:
     folder = output["output_folder"]
-    extract_folder(f"{folder}/conllus", only_new=True)
     check_folder(folder, only_new=True)
 ```
 

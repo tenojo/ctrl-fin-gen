@@ -1,5 +1,7 @@
 """Scientific and data-integrity checks for the independent KFA implementation."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -7,12 +9,13 @@ import unittest
 from unittest.mock import patch
 
 from linguistic_eval._files import digest, read_json, write_json
-from linguistic_eval.kfa_main import parse_filters
+from linguistic_eval.kfa_main import main as kfa_main, parse_filters
 from linguistic_eval.kfa_support.conllu import read_sentences, sentence_blocks
 from linguistic_eval.kfa_support.corpus import extract_corpus, generated_sources, tcbc_sources
 from linguistic_eval.kfa_support.features import extract_features, mattr, count_syllables_finnish
 from linguistic_eval.kfa_support.lauseenvastike import detect
 from linguistic_eval.kfa_support.parsebank import ZipfIndex, build_index
+from linguistic_eval.kfa_support.references import reference_sources
 
 try:
     import numpy as np
@@ -244,6 +247,62 @@ class CacheAndSelectionTests(unittest.TestCase):
         self.assertNotEqual(changed['corpus_id'], first['corpus_id'])
         self.assertEqual(extract_corpus(sources, output, overwrite=True, **kwargs)['reused_documents'], 0)
 
+    def test_reference_cli_respects_document_boundaries_and_reuses_unchanged_documents(self):
+        root = self.root / 'news'
+        collection = root / 'local/collection.conllu'
+        collection.parent.mkdir(parents=True)
+        prefix = '# newdoc id = uutinen ä\n' + SIMPLE * 11 + '# newdoc\n' + SIMPLE * 3
+        last_document = '# newdoc id = uutinen ä\n' + SIMPLE * 2
+        collection.write_text(prefix + last_document, encoding='utf-8')
+        (root / 'plain.conllu').write_text(SIMPLE * 4, encoding='utf-8')
+        output = self.root / 'reference.json'
+        command = ['extract-reference', '--input', str(root), '--name', 'local-news', '--register', 'news',
+                   '--snippet-sentences', '10', '--without-parsebank', '--output', str(output),
+                   '--cache-root', str(self.root / 'cache')]
+
+        def extract():
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(kfa_main(command), 0, stderr.getvalue())
+            return json.loads(stdout.getvalue())
+
+        first = extract()
+        self.assertEqual((first['documents'], first['units']), (4, 5))
+        manifest = read_json(output)
+        self.assertEqual(manifest['kind'], 'reference')
+        self.assertEqual(manifest['selection']['name'], 'local-news')
+        self.assertEqual(manifest['selection']['register'], 'news')
+        documents = manifest['documents']
+        self.assertEqual([document['source_document_id'] for document in documents], ['uutinen ä', None, 'uutinen ä', None])
+        self.assertEqual([document['units'] for document in documents], [2, 1, 1, 1])
+        self.assertEqual(documents[-1]['document_id'], 'plain.conllu')
+        self.assertEqual(len({document['document_id'] for document in documents}), 4)
+        self.assertEqual({document['relative_path'] for document in documents}, {'local/collection.conllu', 'plain.conllu'})
+
+        collection.write_text(prefix.replace(SIMPLE * 11, SIMPLE * 12, 1) + last_document, encoding='utf-8')
+        self.assertEqual(extract()['reused_documents'], 3)
+        self.assertEqual(read_json(output)['totals']['sentences'], 21)
+
+    def test_non_textbooks_can_be_selected_from_caches_without_source_parses(self):
+        from linguistic_eval.kfa_support.corpus import load_corpus, subset_tcbc_corpus
+
+        for name in ('fiction_9_1', 'nonfiction_10_2', 'textbook_10_3', 'older_12_1'):
+            (self.root / (name + '.conllu')).write_text(SIMPLE * 21)
+        self.assertEqual({book['register'] for book in tcbc_sources(self.root, genre='non-textbooks')}, {1, 2})
+        source, output = self.root / 'whole.json', self.root / 'other.json'
+        extract_corpus(tcbc_sources(self.root), source, cache_root=self.root / 'cache',
+                       snippet_sentences=10, selection={'genre': 'whole'})
+        for path in self.root.glob('*.conllu'):
+            path.unlink()
+        subset_tcbc_corpus(source, output, genre='non-textbooks', age_min=9, age_max=10)
+        manifest, matrix, book_ids = load_corpus(output)
+        self.assertEqual(set(book_ids), {'fiction_9_1', 'nonfiction_10_2'})
+        self.assertEqual(manifest['units'], len(matrix))
+        self.assertEqual(manifest['totals']['sentences'], 42)
+        self.assertEqual(manifest['implementation'], read_json(source)['implementation'])
+        with self.assertRaisesRegex(ValueError, 'extends beyond the source manifest'):
+            subset_tcbc_corpus(output, self.root / 'wider.json', genre='non-textbooks')
+
     def make_generation(self):
         experiment = self.root / 'experiments' / 'demo'
         generation = experiment / 'generations' / 'model_run'
@@ -337,6 +396,13 @@ class StatisticsTests(unittest.TestCase):
             self.assertTrue((output / 'bootstrap_convergence.csv').is_file())
             self.assertNotIn('NaN', (output / 'comparison.json').read_text())
             self.assertEqual(np.load(output / 'book_bootstrap_samples.npz')['d'].shape, (20, 164))
+
+            ordinary, selection = reference_sources(root, name='fixture-news', register='news')
+            generic = root / 'generic.json'
+            extract_corpus(ordinary, generic, cache_root=root / 'cache', selection=selection)
+            compared = compare_corpora(root / 'generated.json', generic, output_root=root / 'analysis')
+            self.assertTrue((Path(compared['output']) / 'kfa.csv').is_file())
+
             manifest = read_json(root / 'generated.json')
             feature_file = Path(manifest['documents'][0]['cache']) / 'features.csv'
             feature_file.write_text('corrupted')

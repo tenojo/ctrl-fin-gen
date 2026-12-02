@@ -227,8 +227,6 @@ def gen_parser() -> argparse.ArgumentParser:
     execute.add_argument('--retry-invalid', action='store_true', help='Explicitly retry a completed but invalid selection.')
     report = sampling.add_parser('report', help='Read target/actual counts without making API calls.')
     report.add_argument('directory', type=Path)
-    organize = sampling.add_parser('organize', help='Move old sampler artifacts into request/result subfolders locally.')
-    organize.add_argument('directory', type=Path)
 
     return parser
 
@@ -367,13 +365,10 @@ def run_command(args, root):
     Only a missing new generation name prompts for terminal input.
     """
     if args.command == 'sample':
-        from .sampling import (load_sampling_source, organize_sampling_artifacts,
-                               prepare_sampling, resume_sampling, sampling_report)
+        from .sampling import load_sampling_source, prepare_sampling, resume_sampling, sampling_report
         directory = (root / args.directory).resolve()
         if args.sampling_action == 'report':
             return sampling_report(directory)
-        if args.sampling_action == 'organize':
-            return organize_sampling_artifacts(directory)
         if args.sampling_action == 'run':
             return resume_sampling(directory, retry_unknown=args.retry_unknown, retry_invalid=args.retry_invalid)
         filters = None

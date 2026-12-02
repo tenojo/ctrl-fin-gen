@@ -4,7 +4,6 @@ import ast
 from contextlib import redirect_stderr, redirect_stdout
 import io
 from pathlib import Path
-import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -74,8 +73,7 @@ class InternalBatchTests(unittest.TestCase):
                     spawn.assert_not_called()
 
     def test_cli_options_reach_each_entrypoint_and_reject_nonpositive_values(self):
-        for command, source in [('parse-text', ['--text', 'Hei']), ('parse', ['--input-folder', 'fixture']),
-                                ('benchmark', ['--input-folder', 'fixture'])]:
+        for command, source in [('parse-text', ['--text', 'Hei']), ('parse', ['--input-folder', 'fixture'])]:
             args = parse_args([command, *source, '--tokenizer-batch-size', '12', '--tagger-batch-size', '32'])
             self.assertEqual((args.tokenizer_batch_size, args.tagger_batch_size), (12, 32))
             for flag in ('--tokenizer-batch-size', '--tagger-batch-size'):
@@ -84,38 +82,11 @@ class InternalBatchTests(unittest.TestCase):
         with patch('linguistic_eval.trankit_support.TrankitParser') as client, \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             client.return_value.__enter__.return_value.parse.return_value = {'text': 'Hei'}
-            self.assertEqual(main(['parse-text', '--text', 'Hei', '--tokenizer-batch-size', '12',
+            self.assertEqual(main(['parse-text', '--text', 'Hei', '--device', 'cuda', '--tokenizer-batch-size', '12',
                                    '--tagger-batch-size', '32']), 0)
+        self.assertEqual(client.call_args.kwargs['device'], 'cuda')
         self.assertEqual(client.call_args.kwargs['tokenizer_batch_size'], 12)
         self.assertEqual(client.call_args.kwargs['tagger_batch_size'], 32)
-
-    def test_subprocess_receives_explicit_sizes_and_reports_effective_values_on_stderr(self):
-        process = Mock(stdin=io.StringIO(), stdout=io.StringIO(
-            '{"ready":{"internal_batch_sizes":{"tokenizer":12,"tagger":32}}}\n'))
-        errors = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, 'resources.json').write_text('{}')
-            with patch('subprocess.Popen', return_value=process) as spawn, redirect_stderr(errors):
-                with TrankitParser(cache_dir=tmp, device='cuda', tokenizer_batch_size=12,
-                                   tagger_batch_size=32) as parser:
-                    parser.start()
-                    self.assertEqual(parser.metadata['internal_batch_sizes']['tagger'], 32)
-            argv = spawn.call_args.args[0]
-            self.assertEqual(argv[argv.index('--tokenizer-batch-size') + 1], '12')
-            self.assertEqual(argv[argv.index('--tagger-batch-size') + 1], '32')
-        self.assertIn('tokenizer=12 windows; tagger=32 sentences', errors.getvalue())
-
-    def test_cpu_pool_forwards_sizes_to_every_model(self):
-        with patch('linguistic_eval.trankit_support.parallel.TrankitParser') as client:
-            with TrankitParserPool(workers=2, threads=8, device='cpu', tokenizer_batch_size=5,
-                                   tagger_batch_size=16) as pool:
-                pool.start()
-                self.assertEqual(pool.tokenizer_batch_size, 5)
-                self.assertEqual(pool.metadata['internal_batch_size_overrides']['tagger'], 16)
-            self.assertEqual(client.call_count, 2)
-            for call in client.call_args_list:
-                self.assertEqual(call.kwargs['tokenizer_batch_size'], 5)
-                self.assertEqual(call.kwargs['tagger_batch_size'], 16)
 
     def test_installed_trankit_loaders_receive_requested_sizes_without_loading_models(self):
         # Exercise the actual pinned methods with fake datasets and stop at the

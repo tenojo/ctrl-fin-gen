@@ -13,7 +13,8 @@ from linguistic_eval._files import read_json, read_jsonl, write_json, write_text
 from linguistic_eval.cli import main
 from linguistic_eval.feature_extractor import extract_features, extract_folder
 from linguistic_eval.parser_checks import check_constraints, check_folder, satisfaction_report
-from linguistic_eval.parser_process import parse_folder
+from linguistic_eval.parser_process import parse_experiment, parse_folder
+from linguistic_eval.saved_parses import write_parse_table
 
 TEXT = 'Koulussa lapset lukevat kirjoja. Sähkövirta kulkee.'
 CONLLU = '''# text = Koulussa lapset lukevat kirjoja.
@@ -65,7 +66,7 @@ class WorkflowTests(unittest.TestCase):
         write_json(self.experiment / 'template/template.json', {'constraints': {'wrong': 'mutable template'}})
         self.parser = FakeParser()
         self.generation = self.create_generation('Y')
-        self.output = self.root / 'evaluations/deterministic_checks/X/Y'
+        self.output = self.experiment / 'evaluations/Y'
 
     def create_generation(self, name, constraints=None, statuses=('completed',)):
         folder = self.experiment / 'generations' / name
@@ -94,8 +95,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_full_workflow_reports_passes_and_preserves_generation_inputs(self):
         before = {p: p.read_bytes() for p in self.generation.iterdir()}
-        parsed, extracted, checked = self.run_stages()
-        self.assertEqual((parsed[0]['parsed'], extracted['extracted'], checked['successes']), (1, 1, 1))
+        [parsed] = parse_folder(self.generation, parser=self.parser)
+        checked = check_folder(self.output)
+        self.assertEqual((parsed['parsed'], checked['measured'], checked['successes']), (1, 1, 1))
         record = self.reports()[0]
         self.assertEqual(record['success'], 1)
         self.assertEqual(set(record['satisfied_groups']), set(CONSTRAINTS))
@@ -106,7 +108,22 @@ class WorkflowTests(unittest.TestCase):
         entry = read_json(self.output / 'constraints.json')['texts'][0]
         self.assertEqual(entry['constraints'], CONSTRAINTS)
         self.assertEqual(entry['word_length_unit'], 'characters')
+        [metadata] = read_jsonl(self.output / 'parses.jsonl')
+        self.assertEqual((metadata['text_id'], metadata['status']), (entry['text_id'], 'parsed'))
+        self.assertEqual(list((self.output / 'conllus').glob('*.json')), [])
+        measurements_path = self.output / 'measurements.jsonl'
+        [measurement] = read_jsonl(measurements_path)
+        self.assertEqual(measurement['text_id'], entry['text_id'])
+        self.assertFalse((self.output / 'feature_analysis').exists())
         self.assertEqual({p: p.read_bytes() for p in self.generation.iterdir()}, before)
+
+        legacy = self.output / 'feature_analysis' / (entry['text_id'] + '.json')
+        write_json(legacy, measurement)
+        measurements_path.unlink()
+        with patch('linguistic_eval.feature_extractor.extract_features', side_effect=AssertionError('remeasured')):
+            checked = check_folder(self.output, only_new=True)
+        self.assertEqual((checked['reused'], checked['measurements_reused']), (1, 1))
+        self.assertEqual(read_jsonl(measurements_path), [measurement])
 
     def test_experiment_detection_single_generation_override_and_completed_attempts(self):
         self.generation = self.create_generation('Y', statuses=('completed', 'incomplete', 'failed', 'refused', 'completed'))
@@ -124,6 +141,10 @@ class WorkflowTests(unittest.TestCase):
         custom_experiment = self.root / 'custom-experiment'
         parse_folder(self.experiment, custom_experiment, parser=self.parser)
         self.assertTrue((custom_experiment / 'Z/constraints.json').exists())
+        [legacy] = parse_experiment(self.generation, custom_experiment, parser=self.parser, only_new=True)
+        self.assertEqual((legacy['output_folder'], legacy['reused']), (str(custom_experiment / 'Y'), 1))
+        parse_folder(self.experiment, self.experiment / 'evaluations', parser=self.parser, only_new=True)
+        self.assertTrue((self.experiment / 'evaluations/Z/constraints.json').exists())
 
     def test_only_new_reuses_all_stages_and_default_replaces(self):
         self.run_stages()
@@ -159,17 +180,16 @@ class WorkflowTests(unittest.TestCase):
 
     def test_old_parser_processing_is_not_reused_by_only_new(self):
         self.run_stages()
-        path = next((self.output / 'conllus').glob('*.json'))
-        metadata = read_json(path)
+        [metadata] = read_jsonl(self.output / 'parses.jsonl')
         metadata.pop('parsing_version')
-        write_json(path, metadata)
+        write_parse_table(self.output, [metadata])
         self.assertEqual(check_folder(self.output, only_new=True)['errors'], 1)
         self.assertIn('rerun parse', self.reports()[0]['error'])
         parsed = parse_folder(self.generation, parser=self.parser, only_new=True)
         self.assertEqual(parsed[0]['parsed'], 1)
         self.assertEqual(len(self.parser.calls), 2)
 
-    def test_changed_text_is_reparsed_and_stale_features_cannot_pass(self):
+    def test_changed_text_is_reparsed_and_stale_measurements_are_refreshed(self):
         self.run_stages()
         results = read_jsonl(self.generation / 'results.jsonl')
         results[0]['text'] += ' Uusi virke.'
@@ -179,29 +199,28 @@ class WorkflowTests(unittest.TestCase):
                                       '3\t.\t.\tPUNCT\t_\t_\t2\tpunct\t_\t_\n\n')
         parsed = parse_folder(self.generation, parser=self.parser, only_new=True)
         self.assertEqual(parsed[0]['parsed'], 1)
-        self.assertEqual(check_folder(self.output, only_new=True)['errors'], 1)
-        self.assertEqual(self.reports()[0]['success'], 0)
-        self.assertIn('stale', self.reports()[0]['error'])
-        self.assertEqual(extract_folder(self.output / 'conllus', only_new=True)['extracted'], 1)
-        self.assertEqual(check_folder(self.output, only_new=True)['errors'], 0)
+        checked = check_folder(self.output, only_new=True)
+        self.assertEqual((checked['measured'], checked['errors'], checked['successes']), (1, 0, 0))
         self.assertIn('number_of_sentences', self.reports()[0]['failed_features'])
+        self.assertEqual(extract_folder(self.output / 'conllus', only_new=True)['reused'], 1)
 
-    def test_parser_failure_and_missing_features_are_reported(self):
+    def test_parser_failure_is_reported_without_reusing_measurements(self):
         parse_folder(self.generation, parser=self.parser)
         checked = check_folder(self.output)
-        self.assertEqual(checked['errors'], 1)
-        self.assertEqual(self.reports()[0]['success'], 0)
+        self.assertEqual((checked['errors'], checked['successes']), (0, 1))
         results = read_jsonl(self.generation / 'results.jsonl')
         results[0]['text'] = 'error'
         self.write_rows(self.generation / 'results.jsonl', results)
         parsed = parse_folder(self.generation, parser=self.parser)
         self.assertEqual(parsed[0]['errors'], 1)
         self.assertEqual(list((self.output / 'conllus').glob('*.conllu')), [])
+        self.assertEqual(read_jsonl(self.output / 'parses.jsonl')[0]['status'], 'error')
         check_folder(self.output)
         report = self.reports()[0]
         self.assertEqual(report['success'], 0)
         self.assertIn('Parser unavailable', report['error'])
         self.assertTrue(all(reason['realized_value'] is None for reason in report['failure_reasons']))
+        self.assertEqual(read_jsonl(self.output / 'measurements.jsonl'), [])
         cached = check_folder(self.output, only_new=True)
         self.assertEqual((cached['reused'], cached['errors']), (1, 1))
 
@@ -238,6 +257,7 @@ class WorkflowTests(unittest.TestCase):
         self.write_rows(self.generation / 'results.jsonl', rows)
         self.run_stages(only_new=True, allow_incomplete=True)
         self.assertEqual(self.reports(), [])
+        self.assertEqual(read_jsonl(self.output / 'parses.jsonl'), [])
         self.assertEqual(list((self.output / 'conllus').glob('*.conllu')), [])
 
     def test_legacy_frozen_manifest_and_per_request_vocabulary(self):
@@ -251,7 +271,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(constraints['vocabulary_constraints']['items'], ['kirja'])
         self.assertEqual(self.reports()[0]['success'], 1)
 
-    def test_cli_three_stages_and_only_new_avoid_loading_parser(self):
+    def test_cli_check_can_follow_parse_and_only_new_avoids_loading_parser(self):
         def call(args):
             output = io.StringIO()
             with redirect_stdout(output), redirect_stderr(io.StringIO()):
@@ -259,17 +279,25 @@ class WorkflowTests(unittest.TestCase):
             return json.loads(output.getvalue())
         with patch('linguistic_eval.trankit_support.TrankitParser', return_value=self.parser):
             call(['parse', '--input-folder', str(self.generation)])
-        call(['extract', '--input', str(self.output / 'conllus')])
-        call(['check', '--input', str(self.output)])
+        self.assertEqual(call(['check', '--input', str(self.output)])['measured'], 1)
+        cached = call(['extract', '--input', str(self.output / 'conllus'), '--only-new'])
+        self.assertEqual(cached['reused'], 1)
         with patch('linguistic_eval.trankit_support.TrankitParser', return_value=FakeParser()) as constructor:
             self.assertEqual(call(['parse', '--input-folder', str(self.experiment), '--only-new'])[0]['reused'], 1)
             self.assertEqual(constructor.return_value.calls, [])
         self.assertEqual(self.reports()[0]['success'], 1)
 
     def test_source_folder_cannot_be_used_as_output(self):
-        with self.assertRaisesRegex(ValueError, 'outside'):
-            parse_folder(self.experiment, self.experiment, parser=self.parser)
-        self.assertFalse((self.experiment / 'constraints.json').exists())
+        original_files = {path: path.read_bytes() for path in self.experiment.rglob('*') if path.is_file()}
+        redirected = self.experiment / 'evaluations/redirected'
+        redirected.mkdir(parents=True)
+        (redirected / 'conllus').symlink_to(self.generation, target_is_directory=True)
+        for destination in (self.experiment, self.experiment / 'template', self.generation, redirected):
+            with self.subTest(destination=destination), self.assertRaisesRegex(ValueError, 'outside'):
+                parse_folder(self.generation, destination, parser=self.parser)
+        self.assertEqual(self.parser.calls, [])
+        self.assertEqual({path: path.read_bytes() for path in self.experiment.rglob('*') if path.is_file()},
+                         original_files)
 
 
 class FeatureAndCheckTests(unittest.TestCase):

@@ -4,6 +4,10 @@ Controlled Finnish text generation for education and research. The workflow is:
 **choose a system template → prepare content and controls → create experiments
 and frozen requests → generate → collect → evaluate**.
 
+See the [target experiment workflow](WORKFLOW.md) for the planned stages,
+experiment-local results, and comparisons with generated and reference corpora.
+[AGENTS.md](AGENTS.md) is the central entry point for agents working in this repo.
+
 For the planned third-grade science experiment, follow the
 [pilot workflow](docs/pilot.md). It records the completed word/theme runs and
 the remaining steps for the 24 experimental conditions.
@@ -173,6 +177,10 @@ sampler also supports a vLLM Responses server; that adapter is not registered fo
 the text-generation CLI. See the [CLI and provider reference](docs/cli.md) for
 Gemini installation, provider settings, request reuse, and recovery.
 
+New inference adapters implement the shared `Provider` operations for settings,
+request formatting, execution, result translation, and recovery where applicable.
+Register a working adapter in the provider package. [Provider interface](src/ctrl_fin_gen/providers/base.py)
+
 ## 6. Check progress and collect the generations
 
 ```bash
@@ -233,19 +241,24 @@ are skipped. Known running work is not duplicated. See the
 ## 7. Analyze the saved texts
 
 Generation and evaluation are separate. After configuring the optional Finnish
-parser, run the independent parse, extract, and check stages:
+parser, parse the saved texts and check them against the frozen controls.
 
 ```bash
 linguistic-eval parse --input-folder experiments/science_example --only-new
-linguistic-eval extract --input evaluations/deterministic_checks/science_example --only-new
-linguistic-eval check --input evaluations/deterministic_checks/science_example --only-new
+linguistic-eval check --input experiments/science_example --only-new
 ```
 
 An original generation and its retries form one logical generation. The pipeline
 selects one completed text per original request and writes one combined evaluation
-under the original generation name. All three commands accept experiment scope;
-there is no need to loop through retry folders. Incomplete request plans are
-rejected by default; `--allow-incomplete` opts into partial analysis explicitly.
+under the original generation name. New evaluations go under the experiment's
+`evaluations/` folder. Runs already evaluated in `evaluations/deterministic_checks/`
+continue using that location. Pass the experiment to each command to pick up
+both layouts. Use `--allow-incomplete` for deliberate partial analysis.
+
+`check` computes or reuses the deterministic counts it needs and saves them in
+`measurements.jsonl` beside `constraint_satisfaction.jsonl`. The optional
+`extract` command precomputes the same counts. KFA extracts its own linguistic
+features from the saved parses for corpus comparisons.
 
 The [linguistic-evaluation guide](src/linguistic_eval/README.md) covers parser
 setup, per-text constraint checks, provenance, and output locations. CPU setup
@@ -255,7 +268,7 @@ Parsing supports `--workers 4 --threads 8` for four CPU model processes sharing
 an eight-thread budget, or `--device cuda --batch-size 8` for batched GPU parsing.
 Defaults remain one worker and one text per call. Each CPU worker loads its own
 model. The [throughput guide](src/linguistic_eval/README.md#faster-parsing) covers
-memory, incremental reuse, and a benchmark that compares speed and annotations.
+memory, passage and neural batching, and incremental reuse.
 `--tokenizer-batch-size` and `--tagger-batch-size` independently control the actual
 neural minibatches; passage `--batch-size` alone leaves those internal limits
 unchanged. Their defaults remain upstream values.
@@ -265,8 +278,18 @@ comments. Older saved parses can receive these comments without inference using
 [metadata export workflow](src/linguistic_eval/README.md#add-sentence-comments-to-older-saved-parses).
 
 [KFA extraction and corpus comparison](src/linguistic_eval/kfa_support/README.md)
-are also implemented and consume saved parses. MAUVE, fluency evaluation,
-filtering, and reading-comprehension question generation remain later work.
+consume saved parses. Preview a cohort by run, requested controls and measured
+outcomes before extracting its features. [Cohort selector](src/linguistic_eval/kfa_support/README.md#preview-a-generated-cohort)
+
+To compare with a reference corpus such as news, give KFA a CoNLL-U directory,
+corpus name and register. TCBC has its own age and genre filters. [Reference corpus input](src/linguistic_eval/kfa_support/README.md#add-a-reference-corpus)
+
+Save named cohorts, references, and analysis settings in one comparison file
+to repeat KFA and profile-distance analyses across experiments or runs. [Comparison files](src/linguistic_eval/kfa_support/COMPARISON_FILES.md)
+
+The [linguistic profile distance workflow](src/linguistic_eval/profile_distance/README.md)
+uses cached features from TCBC and generic references to compare batches across constraint settings.
+MAUVE, fluency evaluation and reading-comprehension question generation remain later work.
 Keep the complete generation pool when defining evaluated subsets.
 
 For interactive review, open [constraint_satisfaction.ipynb](notebooks/constraint_satisfaction.ipynb),

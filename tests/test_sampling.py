@@ -8,8 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ctrl_fin_gen.models import GenerationSettings
-from ctrl_fin_gen.sampling import (SamplingError, load_lemma_pool, organize_sampling_artifacts,
-                                   prepare_sampling, resume_sampling, sampling_report)
+from ctrl_fin_gen.sampling import SamplingError, load_lemma_pool, prepare_sampling, resume_sampling, sampling_report
 from ctrl_fin_gen.storage import read_json, read_jsonl, write_json
 from support import FakeProvider
 
@@ -122,11 +121,14 @@ class SamplingRunTests(unittest.TestCase):
         self.assertEqual(report['items']['c']['actual'], 11)
         self.assertEqual(len(read_jsonl(self.directory / 'selections.jsonl')), 40)
 
-    def test_capped_words_are_removed_from_visible_pool_and_response_enum(self):
+    def test_pool_cap_applies_to_prompt_schema_and_validation_after_retry(self):
         self.prepare()
-        provider = FakeProvider(actions=[self.choice('a')] * 3 + [self.choice('b')])
-        report = resume_sampling(self.directory, provider=provider)
-        self.assertEqual(report['status'], 'completed')
+        provider = FakeProvider(actions=[self.choice('a')] * 4 + [self.choice('b')])
+        with self.assertRaisesRegex(SamplingError, 'occurrence limit: a'):
+            resume_sampling(self.directory, provider=provider)
+        self.assertEqual(sampling_report(self.directory)['completed_generations'], 3)
+        self.assertEqual(len(read_jsonl(self.directory / 'results.jsonl')), 4)
+
         # Target 2 plus the minimum tolerance 1 permits a third use, then caps it.
         third = json.loads(provider.calls[2].request.user_prompt)
         self.assertIn('a', [row['item'] for row in third['item_coverage']])
@@ -138,16 +140,9 @@ class SamplingRunTests(unittest.TestCase):
         adapter = create_sampling_provider(self.settings, self.directory / 'unused-provider')
         body = adapter.format_request(fourth)
         self.assertEqual(body['text']['format']['schema']['properties']['items']['items']['enum'], ['b'])
-        self.assertEqual(report['items']['a']['actual'], 3)
 
-    def test_a_model_cannot_bypass_the_pool_cap_by_returning_an_excluded_word(self):
-        self.prepare()
-        provider = FakeProvider(actions=[self.choice('a')] * 4 + [self.choice('b')])
-        with self.assertRaisesRegex(SamplingError, 'occurrence limit: a'):
-            resume_sampling(self.directory, provider=provider)
-        self.assertEqual(sampling_report(self.directory)['completed_generations'], 3)
-        self.assertEqual(len(read_jsonl(self.directory / 'results.jsonl')), 4)
         report = resume_sampling(self.directory, provider=provider, retry_invalid=True)
+        self.assertEqual(report['status'], 'completed')
         self.assertTrue(report['complete'])
         self.assertEqual(report['items']['a']['actual'], 3)
 
@@ -308,65 +303,6 @@ class SamplingRunTests(unittest.TestCase):
         prepare_sampling(other, ['a', 'b', 'c', 'd'], 2, 8, method='random', seed=19)
         resume_sampling(other)
         self.assertEqual(read_jsonl(self.directory / 'selections.jsonl'), read_jsonl(other / 'selections.jsonl'))
-
-    def test_organizing_artifacts_preserves_pending_progress_and_updates_saved_links(self):
-        self.prepare(number=2)
-
-        def interrupted(attempt, event):
-            raise RuntimeError('Interrupted second selection')
-
-        provider = FakeProvider(actions=[self.choice('a'), interrupted])
-        with self.assertRaises(RuntimeError):
-            resume_sampling(self.directory, provider=provider)
-        prepared = [row for row in read_jsonl(self.directory / 'attempts.jsonl') if row['event'] == 'prepared']
-        folder = self.directory / 'provider'
-        folder.mkdir()
-        for row in prepared:
-            write_json(folder / f'{row["attempt_id"]}-request.json', {'input': row['request']['user_prompt']})
-        first = prepared[0]['attempt_id']
-        write_json(folder / f'{first}.json', {'status': 'completed', 'text': 'saved response'})
-        results_path = self.directory / 'results.jsonl'
-        rows = read_jsonl(results_path)
-        rows[0]['native_artifacts'] = [f'provider/{first}.json']
-        results_path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
-        original_journal = results_path.read_bytes()
-        original_state = (self.directory / 'state.json').read_bytes()
-        original_manifest = (self.directory / 'manifest.json').read_bytes()
-        with patch.dict('sys.modules', {'openai': None}):
-            report = organize_sampling_artifacts(self.directory)
-        self.assertEqual(report['moved'], {'requests': 2, 'results': 1, 'events': 0})
-        self.assertEqual(report['updated_result_records'], 1)
-        self.assertEqual((self.directory / 'results-before-organize.jsonl').read_bytes(), original_journal)
-        self.assertEqual((self.directory / 'state.json').read_bytes(), original_state)
-        self.assertEqual((self.directory / 'manifest.json').read_bytes(), original_manifest)
-        self.assertEqual(read_jsonl(results_path)[0]['native_artifacts'], [f'provider/results/{first}.json'])
-        self.assertTrue((folder / f'results/{first}.json').is_file())
-        self.assertFalse((folder / f'{first}.json').exists())
-        self.assertEqual(sampling_report(self.directory)['completed_generations'], 1)
-        again = organize_sampling_artifacts(self.directory)
-        self.assertEqual(sum(again['moved'].values()), 0)
-        self.assertEqual(again['updated_result_records'], 0)
-
-    def test_artifact_organization_refuses_active_runs_and_conflicting_destinations(self):
-        self.prepare(source=['a'], number=1)
-        provider = FakeProvider(actions=[self.choice('a')])
-        resume_sampling(self.directory, provider=provider)
-        attempt = read_jsonl(self.directory / 'attempts.jsonl')[0]['attempt_id']
-        folder = self.directory / 'provider'
-        (folder / 'requests').mkdir(parents=True)
-        old = folder / f'{attempt}-request.json'
-        new = folder / f'requests/{attempt}.json'
-        old.write_text('original', encoding='utf-8')
-        new.write_text('different', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'different data'):
-            organize_sampling_artifacts(self.directory)
-        self.assertEqual(old.read_text(), 'original')
-        lock = self.directory / '.lock'
-        lock.write_text('another writer', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'locked'):
-            organize_sampling_artifacts(self.directory)
-        self.assertTrue(lock.exists())
-
 
 if __name__ == '__main__':
     unittest.main()

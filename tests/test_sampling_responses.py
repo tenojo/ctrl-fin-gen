@@ -62,11 +62,14 @@ class SamplingResponsesTests(unittest.TestCase):
                 provider = create_sampling_provider(settings, Path(temporary), client)
                 request = GenerationRequest('r1', 'c1', 1, '', '', {})
                 attempt = GenerationAttempt(request, 'run1', 'old-attempt')
-                write_json(Path(temporary) / 'old-attempt.json', response())
+                original = Path(temporary) / 'old-attempt.json'
+                write_json(original, response())
+                evidence = original.read_bytes()
                 recovered = provider.recover_request(attempt, {})
                 self.assertEqual(recovered.outcome, 'finished')
                 self.assertEqual(recovered.result.native_artifacts, ['provider/results/old-attempt.json'])
                 self.assertEqual(read_json(Path(temporary) / 'results/old-attempt.json')['id'], 'resp_1')
+                self.assertEqual(original.read_bytes(), evidence)
 
     def test_unsupported_backend_mode_and_missing_vllm_host_fail_locally(self):
         cases = [GenerationSettings('gemini', 'test-model', 500),

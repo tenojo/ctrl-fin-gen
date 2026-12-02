@@ -1,6 +1,6 @@
 """GPU routing/provisioning checks; no downloads, real CUDA, or corpus access."""
 
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
 import io
 import json
@@ -12,7 +12,6 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from linguistic_eval.cli import main as eval_main
 from linguistic_eval.trankit_support import ParserError, TrankitParser
 from linguistic_eval.trankit_support import _trankit_worker as worker
 
@@ -44,23 +43,29 @@ class DeviceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'device'):
             TrankitParser(device='auto')
 
-    def test_cuda_is_forwarded_without_changing_scheduler_gpu_visibility(self):
-        process = Mock(stdout=io.StringIO('{"ready":{"device":"cuda"}}\n'), stdin=io.StringIO())
+    def test_cuda_subprocess_receives_device_threads_and_batch_sizes(self):
+        ready = {'device': 'cuda', 'internal_batch_sizes': {'tokenizer': 12, 'tagger': 32}}
+        process = Mock(stdout=io.StringIO(json.dumps({'ready': ready}) + '\n'), stdin=io.StringIO())
+        errors = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, 'resources.json').write_text('{}')
             with patch.dict(os.environ, {'CUDA_VISIBLE_DEVICES': 'allocated-gpu', 'SLURM_CPUS_PER_TASK': '32'}), \
-                    patch('subprocess.Popen', return_value=process) as spawn:
-                with TrankitParser(cache_dir=tmp, device='cuda') as parser:
+                    patch('subprocess.Popen', return_value=process) as spawn, redirect_stderr(errors):
+                with TrankitParser(cache_dir=tmp, device='cuda', tokenizer_batch_size=12,
+                                   tagger_batch_size=32) as parser:
                     parser.start()
-                    self.assertEqual(parser.metadata['device'], 'cuda')
+                    self.assertEqual(parser.metadata, ready)
                 argv = spawn.call_args.args[0]
-                self.assertEqual(argv[argv.index('--device') + 1], 'cuda')
-                self.assertEqual(argv[argv.index('--threads') + 1], '32')
+                expected_flags = {'--device': 'cuda', '--threads': '32',
+                                  '--tokenizer-batch-size': '12', '--tagger-batch-size': '32'}
+                for flag, value in expected_flags.items():
+                    self.assertEqual(argv[argv.index(flag) + 1], value)
                 env = spawn.call_args.kwargs['env']
                 self.assertEqual(env['CUDA_VISIBLE_DEVICES'], 'allocated-gpu')
                 self.assertEqual(env['CUBLAS_WORKSPACE_CONFIG'], ':4096:8')
                 self.assertEqual(env['OMP_NUM_THREADS'], '32')
                 self.assertEqual(env['MKL_NUM_THREADS'], '32')
+        self.assertIn('tokenizer=12 windows; tagger=32 sentences', errors.getvalue())
 
     def test_gpu_startup_failure_is_reported_instead_of_cpu_fallback(self):
         process = Mock(stdout=io.StringIO('{"error":"CUDA was requested but is unavailable"}\n'),
@@ -71,14 +76,6 @@ class DeviceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ParserError, 'CUDA'):
                     TrankitParser(cache_dir=tmp, device='cuda').start()
         self.assertTrue(process.stdin.closed)
-
-    def test_cli_forwards_device(self):
-        with patch('linguistic_eval.trankit_support.TrankitParser') as backend:
-            backend.return_value.__enter__.return_value.parse.return_value = {'text': 'Hei.'}
-            with redirect_stdout(io.StringIO()):
-                self.assertEqual(eval_main(['parse-text', '--text', 'Hei.', '--device', 'cuda']), 0)
-        self.assertEqual(backend.call_args.kwargs['device'], 'cuda')
-
 
 
 class WorkerTests(unittest.TestCase):
@@ -120,30 +117,30 @@ class WorkerTests(unittest.TestCase):
             legacy_loading = os.environ.get('TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD')
         return status, [json.loads(line) for line in output.getvalue().splitlines()], calls, legacy_loading
 
-    def test_gpu_execution_records_actual_device_and_cuda_provenance(self):
-        status, messages, calls, legacy_loading = self.run_worker()
-        self.assertEqual(status, 0)
-        self.assertTrue(calls[0]['gpu'])
-        self.assertEqual(messages[0]['ready']['device'], 'cuda')
-        self.assertEqual(messages[0]['ready']['cuda']['device_name'], 'Fixture GH200')
-        self.assertEqual(messages[1]['result']['parser']['cuda']['runtime'], '13.0')
-        self.assertEqual(legacy_loading, '1')
+    def test_gpu_worker_records_device_and_effective_batch_provenance(self):
+        defaults = {'tokenizer': 3, 'tagger': 8}
+        overrides = {'tokenizer': 12, 'tagger': 32}
+        for flags, batch_sizes in (([], defaults),
+                                   (['--tokenizer-batch-size', '12', '--tagger-batch-size', '32'], overrides)):
+            with self.subTest(batch_sizes=batch_sizes):
+                status, messages, calls, legacy_loading = self.run_worker(batch_options=flags)
+                self.assertEqual(status, 0)
+                self.assertTrue(calls[0]['gpu'])
+                ready = messages[0]['ready']
+                parser = messages[1]['result']['parser']
+                self.assertEqual(ready['device'], 'cuda')
+                self.assertEqual(ready['cuda']['device_name'], 'Fixture GH200')
+                self.assertEqual(parser['cuda']['runtime'], '13.0')
+                self.assertEqual(legacy_loading, '1')
+                self.assertEqual(ready['internal_batch_sizes'], batch_sizes)
+                if flags:
+                    self.assertEqual(parser['internal_batch_size_overrides'], batch_sizes)
 
     def test_unavailable_cuda_does_not_construct_pipeline(self):
         status, messages, calls, _ = self.run_worker(available=False)
         self.assertEqual(status, 1)
         self.assertIn('CUDA was requested but is unavailable', messages[0]['error'])
         self.assertEqual(calls, [])
-
-    def test_worker_records_effective_and_requested_neural_batch_sizes(self):
-        _, defaults, _, _ = self.run_worker()
-        self.assertEqual(defaults[0]['ready']['internal_batch_sizes'], {'tokenizer': 3, 'tagger': 8})
-        status, messages, _, _ = self.run_worker(batch_options=[
-            '--tokenizer-batch-size', '12', '--tagger-batch-size', '32'])
-        self.assertEqual(status, 0)
-        self.assertEqual(messages[0]['ready']['internal_batch_sizes'], {'tokenizer': 12, 'tagger': 32})
-        self.assertEqual(messages[1]['result']['parser']['internal_batch_size_overrides'],
-                         {'tokenizer': 12, 'tagger': 32})
 
     def test_unexpected_cpu_selection_fails_before_ready(self):
         status, messages, _, _ = self.run_worker(actual_device='cpu')

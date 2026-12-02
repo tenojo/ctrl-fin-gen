@@ -147,12 +147,3 @@ class SamplingCLITests(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertEqual(json.loads(output)['status'], 'completed')
         self.assertTrue(all(item['actual'] == 8 for item in json.loads(output)['items'].values()))
-
-    def test_organize_command_is_local_and_does_not_change_progress(self):
-        self.assertEqual(self.cli(self.prepare_args())[0], 0)
-        before = (self.root / 'sampler/state.json').read_bytes()
-        with patch.dict('sys.modules', {'openai': None}):
-            code, output, errors = self.cli(['sample', 'organize', 'sampler'])
-        self.assertEqual(code, 0, errors)
-        self.assertEqual(json.loads(output)['moved'], {'requests': 0, 'results': 0, 'events': 0})
-        self.assertEqual((self.root / 'sampler/state.json').read_bytes(), before)

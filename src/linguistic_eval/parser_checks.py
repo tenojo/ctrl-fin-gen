@@ -4,13 +4,14 @@ import json
 from pathlib import Path
 import re
 
-from ._files import digest, read_json, read_jsonl, write_text
-from .feature_extractor import EXTRACTOR_VERSION
+from ._files import digest, read_json, read_jsonl, write_jsonl
+from .feature_extractor import EXTRACTOR_VERSION, MEASUREMENTS_FILE, SavedMeasurements, measure_conllu
 from .parser_process import PARSING_VERSION
 from .generation_sets import evaluation_folders, require_complete, validate_evaluation
+from .saved_parses import SavedParses
 
 UPOS = set('ADJ ADP ADV AUX CCONJ DET INTJ NOUN NUM PART PRON PROPN PUNCT SCONJ SYM VERB X'.split())
-CHECKER_VERSION = '2'
+CHECKER_VERSION = '3'
 
 
 def _compare(group, feature, target, realized, reason=None):
@@ -137,6 +138,11 @@ def satisfaction_report(checks):
     }
 
 
+def check_input_fingerprint(entry, saved_parse, measurement, error):
+    return digest(json.dumps([CHECKER_VERSION, PARSING_VERSION, EXTRACTOR_VERSION, entry,
+                              saved_parse.metadata_text, saved_parse.conllu_sha256, measurement, error], sort_keys=True))
+
+
 def check_folder(input_folder, *, constraints_path=None, features_folder=None, output_file=None, only_new=False,
                  allow_incomplete=False):
     """Check a logical generation or experiment; incomplete sets require an opt-in."""
@@ -157,48 +163,57 @@ def check_folder(input_folder, *, constraints_path=None, features_folder=None, o
         results = [check_folder(generation, only_new=only_new, allow_incomplete=allow_incomplete)
                    for generation in generations]
         return {'output_folder': str(folder), 'generations': results,
-                **{key: sum(item[key] for item in results) for key in ('checked', 'reused', 'successes', 'errors')}}
+                **{key: sum(item[key] for item in results)
+                   for key in ('checked', 'reused', 'successes', 'errors', 'measured', 'measurements_reused')}}
     constraints_path = Path(constraints_path) if constraints_path else folder / 'constraints.json'
-    features_folder = Path(features_folder) if features_folder else folder / 'feature_analysis'
+    save_measurements = output_file is None
     output_file = Path(output_file) if output_file else folder / 'constraint_satisfaction.jsonl'
+    measurements_path = folder / MEASUREMENTS_FILE
+    if output_file.resolve() == measurements_path.resolve():
+        raise ValueError('Choose a report output separate from the measurements table.')
     index = read_json(constraints_path)
     validate_evaluation(index, allow_incomplete=allow_incomplete)
     entries = index['texts']
     previous = {r['text_id']: r for r in read_jsonl(output_file)} if only_new and output_file.exists() else {}
+    parses = SavedParses(folder)
+    cache = SavedMeasurements(measurements_path, legacy_folder=folder / 'feature_analysis')
+    supplied = None
+    if features_folder is not None:
+        source = Path(features_folder)
+        supplied = (SavedMeasurements(source / MEASUREMENTS_FILE, legacy_folder=source) if source.is_dir()
+                    else SavedMeasurements(source))
+    measurements = []
+    measured, measurements_reused = 0, 0
     reports, checked, reused = [], 0, 0
     for entry in entries:
         text_id = entry['text_id']
-        if not re.fullmatch('[0-9a-f]{24}', text_id):
-            raise ValueError(f'Invalid text_id in constraints.json: {text_id}')
-        feature_path = features_folder / (text_id + '.json')
-        parse_path = folder / 'conllus' / (text_id + '.json')
-        conllu_path = parse_path.with_suffix('.conllu')
-        feature_text = feature_path.read_text(encoding='utf-8') if feature_path.exists() else ''
-        parse_text = parse_path.read_text(encoding='utf-8') if parse_path.exists() else ''
-        conllu_hash = digest(conllu_path.read_text(encoding='utf-8')) if conllu_path.exists() else ''
-        fingerprint = digest(CHECKER_VERSION + json.dumps(entry, sort_keys=True) + feature_text + parse_text + conllu_hash)
+        saved_parse = parses.read(text_id, normalize_conllu_newlines=True)
+        conllu_hash = saved_parse.conllu_sha256
+        measurement, features, error = None, None, None
+        try:
+            parsed = saved_parse.validated_metadata(entry['text'], parsing_version=PARSING_VERSION)
+            if parsed['text_sha256'] != entry['text_sha256']:
+                raise ValueError('Parsed text has changed; rerun parse.')
+            if supplied is not None:
+                measurement = supplied.reusable(text_id, conllu_hash)
+            measurement = measurement or cache.reusable(text_id, conllu_hash)
+            if measurement is None:
+                measurement = measure_conllu(text_id, saved_parse.conllu_text, conllu_hash)
+                measured += int(measurement['status'] == 'extracted')
+            else:
+                measurements_reused += 1
+            measurements.append(measurement)
+            if measurement['status'] == 'extracted':
+                features = measurement['features']
+            else:
+                error = measurement['error']
+        except (ValueError, KeyError) as exception:
+            error = str(exception)
+        fingerprint = check_input_fingerprint(entry, saved_parse, measurement, error)
         if only_new and previous.get(text_id, {}).get('input_sha256') == fingerprint:
             reports.append(previous[text_id])
             reused += 1
             continue
-        features, error = None, None
-        try:
-            parsed = json.loads(parse_text) if parse_text else {}
-            extracted = json.loads(feature_text) if feature_text else {}
-            if parsed.get('status') != 'parsed':
-                raise ValueError(parsed.get('error', 'Parsed text is missing.'))
-            if parsed.get('parsing_version') != PARSING_VERSION:
-                raise ValueError('Parser processing has changed; rerun parse and extract.')
-            if (parsed.get('text_sha256') != entry['text_sha256'] or digest(entry['text']) != entry['text_sha256']
-                    or parsed.get('conllu_sha256') != conllu_hash):
-                raise ValueError('Parsed text has changed; rerun parse and extract.')
-            if extracted.get('status') != 'extracted':
-                raise ValueError(extracted.get('error', 'Feature analysis is missing; run extract.'))
-            if extracted.get('conllu_sha256') != conllu_hash or extracted.get('extractor_version') != EXTRACTOR_VERSION:
-                raise ValueError('Feature analysis is stale; rerun extract.')
-            features = extracted['features']
-        except (ValueError, KeyError) as exception:
-            error = str(exception)
         report = {key: entry.get(key) for key in
                   ('text_id', 'request_id', 'attempt_id', 'configuration_id', 'repetition_index',
                    'source_generation', 'source_folder', 'submission_id')}
@@ -212,6 +227,9 @@ def check_folder(input_folder, *, constraints_path=None, features_folder=None, o
         report['checker_version'] = CHECKER_VERSION
         reports.append(report)
         checked += 1
-    write_text(output_file, ''.join(json.dumps(r, ensure_ascii=False, allow_nan=False) + '\n' for r in reports))
+    if save_measurements:
+        write_jsonl(measurements_path, measurements)
+    write_jsonl(output_file, reports)
     return {'output_file': str(output_file), 'checked': checked, 'reused': reused,
-            'successes': sum(r['success'] for r in reports), 'errors': sum('error' in r for r in reports)}
+            'successes': sum(r['success'] for r in reports), 'errors': sum('error' in r for r in reports),
+            'measured': measured, 'measurements_reused': measurements_reused}

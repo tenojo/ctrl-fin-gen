@@ -1,4 +1,4 @@
-"""CPU concurrency, resumable saved parsing, and read-only timing on fixtures."""
+"""CPU concurrency and resumable saved parsing on fixtures."""
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
@@ -16,7 +16,6 @@ from linguistic_eval.cli import main
 from linguistic_eval.feature_extractor import extract_folder
 from linguistic_eval.parser_process import parse_folder
 from linguistic_eval.parser_checks import check_folder
-from linguistic_eval.parsing_benchmark import benchmark_parsing
 from linguistic_eval.trankit_support.parallel import TrankitParserPool
 
 
@@ -30,13 +29,10 @@ class PoolTests(unittest.TestCase):
         class Client:
             def __init__(self, **options):
                 self.owner, self.options = get_ident(), options
-                self.closed, self.started, self.calls = False, 0, []
+                self.closed, self.calls = False, []
                 self.metadata = {'owner': self.owner}
                 with lock:
                     clients.append(self)
-
-            def start(self):
-                self.started += 1
 
             def parse(self, text):
                 self.assert_owner()
@@ -55,18 +51,22 @@ class PoolTests(unittest.TestCase):
                 self.closed = True
 
         with patch('linguistic_eval.trankit_support.parallel.TrankitParser', Client):
-            with TrankitParserPool(workers=2, threads=8, device='cpu') as parser:
+            with TrankitParserPool(workers=2, threads=8, device='cpu',
+                                   tokenizer_batch_size=5, tagger_batch_size=16) as parser:
                 self.assertEqual(parser.parse_many([]), [])
                 self.assertEqual(clients, [])
-                parser.start()
-                self.assertEqual(len(clients), 2)
-                self.assertTrue(all(client.started == 1 for client in clients))
                 for texts in (['first', 'second'], ['bad', 'last']):
                     outcomes = parser.parse_many(texts)
                     self.assertEqual(outcomes[-1]['result']['text'], texts[-1])
                 self.assertIn('error', outcomes[0])
                 self.assertEqual(parser.metadata['threads_per_worker'], 4)
                 self.assertEqual({client.options['threads'] for client in clients}, {4})
+                self.assertEqual(parser.tokenizer_batch_size, 5)
+                self.assertEqual(parser.metadata['internal_batch_size_overrides'],
+                                 {'tokenizer': 5, 'tagger': 16})
+                for client in clients:
+                    self.assertEqual(client.options['tokenizer_batch_size'], 5)
+                    self.assertEqual(client.options['tagger_batch_size'], 16)
                 self.assertEqual(len(clients), 2)
             self.assertTrue(all(client.closed for client in clients))
             parser.close()
@@ -90,15 +90,15 @@ class PoolTests(unittest.TestCase):
             def __init__(self, **kwargs):
                 clients.append(self)
                 self.closed = False
-            def start(self):
+            def parse(self, text):
                 raise RuntimeError('fixture startup failure')
             def close(self):
                 self.closed = True
         with patch('linguistic_eval.trankit_support.parallel.TrankitParser', Client):
             with self.assertRaisesRegex(RuntimeError, 'startup failure'):
                 with TrankitParserPool(workers=2, threads=2, device='cpu') as parser:
-                    parser.start()
-        self.assertEqual(len(clients), 2)
+                    parser.parse('first input')
+        self.assertEqual(len(clients), 1)
         self.assertTrue(all(client.closed for client in clients))
 
 
@@ -152,11 +152,11 @@ class SavedBatchTests(unittest.TestCase):
         index = read_json(self.output / 'constraints.json')
         self.assertTrue(index['complete'])
         self.assertEqual(index['retry_generations'], ['retry'])
-        sidecars = [read_json(self.output / 'conllus' / (row['text_id'] + '.json')) for row in index['texts']]
-        self.assertEqual(sidecars[3]['source_generation'], 'retry')
-        self.assertEqual(sidecars[3]['attempt_id'], 'retry3')
-        self.assertEqual(sidecars[3]['execution']['batch_size'], 2)
-        self.assertEqual(sidecars[3]['batch']['text_ids'], [row['text_id'] for row in index['texts'][:4]])
+        metadata = read_jsonl(self.output / 'parses.jsonl')
+        self.assertEqual(metadata[3]['source_generation'], 'retry')
+        self.assertEqual(metadata[3]['attempt_id'], 'retry3')
+        self.assertEqual(metadata[3]['execution']['batch_size'], 2)
+        self.assertEqual(metadata[3]['batch']['text_ids'], [row['text_id'] for row in index['texts'][:4]])
         self.assertEqual(extract_folder(self.output)['extracted'], 7)
         self.assertEqual(check_folder(self.output)['checked'], 7)
         reports = read_jsonl(self.output / 'constraint_satisfaction.jsonl')
@@ -180,24 +180,20 @@ class SavedBatchTests(unittest.TestCase):
         self.assertEqual((result['parsed'], result['reused']), (1, 6))
         self.assertEqual(self.calls, ['Text 3'])
         self.calls.clear()
-        self.assertEqual(self.parse(batch_size=2, only_new=True)['reused'], 7)
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.parse(batch_size=1, only_new=True)['parsed'], 7)
-
-    def test_all_cached_does_not_start_a_parallel_model(self):
-        self.parse()
+        # A fully cached follow-up should not start a parallel model.
         with patch('linguistic_eval.trankit_support.parallel.TrankitParser') as client:
             with TrankitParserPool(workers=2, threads=8, device='cpu') as parser:
-                result = parse_folder(self.original, self.output, parser=parser, only_new=True)[0]
+                result = parse_folder(self.original, self.output, parser=parser,
+                                      batch_size=2, only_new=True)[0]
             self.assertEqual(result['reused'], 7)
             client.assert_not_called()
+        self.assertEqual(self.parse(batch_size=1, only_new=True)['parsed'], 7)
 
     def test_neural_batch_changes_invalidate_cache_in_both_directions(self):
         self.parse(batch_size=2)
         self.parser.tokenizer_batch_size, self.parser.tagger_batch_size = 12, 32
         self.assertEqual(self.parse(batch_size=2, only_new=True)['parsed'], 7)
-        index = read_json(self.output / 'constraints.json')
-        metadata = read_json(self.output / 'conllus' / (index['texts'][0]['text_id'] + '.json'))
+        metadata = read_jsonl(self.output / 'parses.jsonl')[0]
         self.assertEqual(metadata['execution']['tokenizer_batch_size'], 12)
         self.assertEqual(metadata['execution']['tagger_batch_size'], 32)
         self.calls.clear()
@@ -208,24 +204,7 @@ class SavedBatchTests(unittest.TestCase):
         self.parser.tokenizer_batch_size, self.parser.tagger_batch_size = None, None
         self.assertEqual(self.parse(batch_size=2, only_new=True)['parsed'], 7)
 
-    def test_benchmark_warms_up_separately_reports_differences_and_writes_nothing(self):
-        before = {str(path): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
-        changed = GOOD.replace('\tINTJ\t', '\tNOUN\t')
-        self.parser.workers = 1
-        self.parser.parse_many = lambda texts: [{'result': {'text': text, 'conllu': changed}} for text in texts]
-        messages = []
-        report = benchmark_parsing(self.original, parser=self.parser, batch_sizes=[1, 2], limit=4,
-                                   progress=messages.append)
-        self.parser.start.assert_called_once()
-        self.assertGreaterEqual(report['startup_seconds'], 0)
-        self.assertEqual(report['sample_size'], 4)
-        self.assertEqual(len(self.calls), 5)  # One warm-up plus four timed individual parses.
-        self.assertTrue(report['measurements'][0]['all_outputs_identical_to_first_setting'])
-        self.assertEqual(len(report['measurements'][1]['conllu_differences_vs_first_setting']), 4)
-        self.assertEqual(before, {str(path): path.read_bytes() for path in self.root.rglob('*') if path.is_file()})
-        self.assertFalse(self.output.exists())
-
-    def test_cli_parallel_routing_invalid_options_and_existing_report_protection(self):
+    def test_cli_parallel_routing_and_invalid_options(self):
         with patch('linguistic_eval.trankit_support.parallel.TrankitParserPool') as backend, \
                 patch('linguistic_eval.parser_process.parse_folder', return_value=[{'errors': 0}]) as parse, \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
@@ -237,13 +216,6 @@ class SavedBatchTests(unittest.TestCase):
         for flags in (['--workers', '0'], ['--workers', '4', '--threads', '2'], ['--batch-size', '0']):
             with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args(['parse', '--input-folder', str(self.original)] + flags)
-        report = self.root / 'benchmark.json'
-        report.write_text('original report')
-        with patch('linguistic_eval.trankit_support.TrankitParser') as backend, \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.assertEqual(main(['benchmark', '--input-folder', str(self.original), '--output', str(report)]), 1)
-            backend.assert_not_called()
-        self.assertEqual(report.read_text(), 'original report')
 
 
 if __name__ == '__main__':

@@ -6,8 +6,6 @@ it never creates reading texts or expands the pilot matrix itself.
 """
 
 import json
-import os
-import tempfile
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
@@ -174,88 +172,6 @@ def sampling_report(directory):
     report = stratification_report(plan, [record['items'] for record in records])
     report['status'] = state['status']
     return report
-
-
-def organize_sampling_artifacts(directory):
-    """Move legacy sampler artifacts into requests/results/events subfolders.
-
-    This is local and holds the sampler lock. Update saved native-artifact links
-    while retaining the original result journal as a backup. Existing different
-    destination files cause an error before anything is moved. Repeating the
-    operation is safe, including after interruption partway through the moves.
-    Progress, pending attempts, and the frozen manifest are not modified.
-    """
-    directory = Path(directory)
-    _load_sampling(directory)
-    with submission_lock(directory):
-        _, state, _ = _load_sampling(directory)
-        results_path = directory / 'results.jsonl'
-        original = results_path.read_bytes() if results_path.exists() else b''
-        try:
-            results = [json.loads(line) for line in original.splitlines() if line.strip()]
-        except ValueError:
-            raise ValueError('The result journal has an incomplete/invalid row; recover it before organizing artifacts.') from None
-        attempts = read_jsonl(directory / 'attempts.jsonl')
-        identifiers = {row['attempt_id'] for row in results}
-        identifiers.update(row['attempt_id'] for row in attempts if row.get('event') == 'prepared')
-        if state['pending']:
-            identifiers.add(state['pending']['attempt']['attempt_id'])
-        provider = directory / 'provider'
-        suffixes = {'requests': '-request.json', 'results': '.json', 'events': '-events.jsonl'}
-        moves, references = [], {}
-        for identifier in sorted(identifiers):
-            if not isinstance(identifier, str) or not identifier or '/' in identifier or '\\' in identifier:
-                raise ValueError('Invalid sampling attempt ID.')
-            for kind, suffix in suffixes.items():
-                old = provider / f'{identifier}{suffix}'
-                extension = '.jsonl' if kind == 'events' else '.json'
-                new = provider / kind / f'{identifier}{extension}'
-                if old.exists():
-                    if new.exists() and old.read_bytes() != new.read_bytes():
-                        raise ValueError(f'Artifact destination already contains different data: {new}')
-                    moves.append((old, new, kind))
-                if old.exists() or new.exists():
-                    references[f'provider/{old.name}'] = f'provider/{kind}/{new.name}'
-        updated = 0
-        for row in results:
-            before = row.get('native_artifacts', [])
-            after = [references.get(path, path) for path in before]
-            if before != after:
-                row['native_artifacts'] = after
-                updated += 1
-        backup = directory / 'results-before-organize.jsonl'
-        if updated and not backup.exists():
-            with backup.open('xb') as handle:
-                handle.write(original)
-                handle.flush()
-                os.fsync(handle.fileno())
-        moved = dict.fromkeys(suffixes, 0)
-        for old, new, kind in moves:
-            new.parent.mkdir(parents=True, exist_ok=True)
-            if new.exists():
-                old.unlink()  # Preflight verified identical bytes.
-            else:
-                old.rename(new)
-            moved[kind] += 1
-        if updated:
-            # An atomic journal replacement keeps all finished attempts intact.
-            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory,
-                                             prefix='results-organize-', suffix='.tmp', delete=False) as handle:
-                temporary = Path(handle.name)
-                try:
-                    for row in results:
-                        handle.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n')
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                except BaseException:
-                    temporary.unlink()
-                    raise
-            try:
-                temporary.replace(results_path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        return {'moved': moved, 'updated_result_records': updated,
-                'result_journal_backup': str(backup) if backup.exists() else None}
 
 
 def _available_items(plan, records):

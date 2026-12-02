@@ -64,7 +64,7 @@ class CLITests(WorkspaceTest):
 
     def test_errors_are_clear_for_unsupported_backends_and_missing_credentials(self):
         self.create()
-        args = ['generate', 'test', '--name', 'first', '--backend', 'vllm_python',
+        args = ['generate', 'test', '--name', 'first', '--backend', 'unregistered_backend',
                 '--model', 'test-model', '--max-length', '500', '--samples', '1']
         code, _, errors = self.run_cli(args)
         self.assertEqual(code, 1)

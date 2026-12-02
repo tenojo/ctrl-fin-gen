@@ -191,9 +191,10 @@ Structure.py         f46aaa867ed13234847e1b7d1ccebd5b1318a7f418dc4b999419d297620
 `tests/test_kfa.py` checks hand-computed feature fixtures, exact tags, punctuation,
 short-unit missingness, morphology/context rules, the Zipf cutoff, cache reuse
 and invalidation, weighted d, missing values, and book resampling against explicit
-snippet duplication. The optional `scripts/audit_kfa_legacy.py` runs the original
-TCBC_tools functions on the same selected rows for direct numeric review; its
-read-only audit requires pandas in addition to NumPy. New features are labelled
+snippet duplication. The historical numeric audit compared the original
+TCBC_tools functions on the same selected rows. Its source revision and rerun
+command are recorded in the [validation notes](VALIDATION.md#direct-original-code-audit).
+New features are labelled
 as having no old counterpart; adjusted features are expected to differ in the
 documented cases. Neither test suite substitutes for linguistic validation of
 the new LV and POS diversity measurements.

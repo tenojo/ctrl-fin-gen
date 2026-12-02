@@ -5,6 +5,7 @@ import re
 
 from ._files import digest, read_json, write_json, write_text
 from .conllu_metadata import CONLLU_METADATA_VERSION, annotate_conllu
+from .saved_parses import SavedParses, write_parse_table
 
 
 def export_conllu_metadata(input_folder, output_folder, *, progress=None):
@@ -20,18 +21,20 @@ def export_conllu_metadata(input_folder, output_folder, *, progress=None):
     indexes = [(path, read_json(path)) for path in paths]
 
     def documents(path, index):
+        parses = SavedParses(path.parent)
         seen = set()
         for entry in index['texts']:
             text_id = entry['text_id']
             if not re.fullmatch('[0-9a-f]{24}', text_id) or text_id in seen:
                 raise ValueError('Invalid or duplicate text_id in constraints index.')
             seen.add(text_id)
-            parsed_path = path.parent / 'conllus' / (text_id + '.json')
-            parsed = read_json(parsed_path)
+            parsed = parses.metadata(text_id)
+            if not parsed:
+                raise ValueError(f'Missing parse metadata for {text_id} in {path.parent}.')
             if parsed.get('status') != 'parsed':
                 yield entry, parsed, None, None
                 continue
-            conllu_path = parsed_path.with_suffix('.conllu')
+            conllu_path = parses.conllus / (text_id + '.conllu')
             conllu = conllu_path.read_text(encoding='utf-8')
             if (digest(conllu) != parsed.get('conllu_sha256')
                     or digest(entry['text']) != entry['text_sha256']
@@ -52,20 +55,25 @@ def export_conllu_metadata(input_folder, output_folder, *, progress=None):
         target = output / path.parent.relative_to(source)
         write_json(target / 'constraints.json', index)
         provenance.append({'source': str(path), 'sha256': digest(path.read_text(encoding='utf-8'))})
+        rows = []
         for entry, parsed, conllu, annotated in documents(path, index):
-            destination = target / 'conllus' / (entry['text_id'] + '.json')
+            text_id = entry['text_id']
+            parsed = {**parsed, 'text_id': text_id}
             if annotated is None:
-                write_json(destination, parsed)
+                rows.append(parsed)
                 counts['retained_parser_errors'] += 1
                 continue
-            write_text(destination.with_suffix('.conllu'), annotated)
-            write_json(destination, {**parsed, 'conllu_sha256': digest(annotated),
-                       'conllu_metadata_version': CONLLU_METADATA_VERSION,
-                       'metadata_export': {'source_conllu': str(path.parent / 'conllus' / (entry['text_id'] + '.conllu')),
-                                           'source_conllu_sha256': digest(conllu),
-                                           'policy': 'align_original_surface_forms_preserve_token_rows_v1'}})
+            filename = text_id + '.conllu'
+            write_text(target / 'conllus' / filename, annotated)
+            rows.append({**parsed, 'conllu_sha256': digest(annotated),
+                         'conllu_metadata_version': CONLLU_METADATA_VERSION,
+                         'metadata_export': {'source_conllu': str(path.parent / 'conllus' / filename),
+                                             'source_conllu_sha256': digest(conllu),
+                                             'policy': 'align_original_surface_forms_preserve_token_rows_v1'}})
             counts['annotated'] += 1
             counts['sentences'] += sum(line.startswith('# sent_id = ') for line in annotated.splitlines())
+        (target / 'conllus').mkdir(exist_ok=True)
+        write_parse_table(target, rows)
         if progress:
             progress(f"Added CoNLL-U metadata: {path.parent}; {counts['annotated']} texts saved")
     write_json(output / 'conllu_metadata_export.json', {

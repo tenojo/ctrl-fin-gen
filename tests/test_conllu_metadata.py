@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from linguistic_eval._files import digest, read_json, write_json, write_text
+from linguistic_eval._files import digest, read_json, read_jsonl, write_json, write_text
 from linguistic_eval.cli import main
 from linguistic_eval.conllu_export import export_conllu_metadata
 from linguistic_eval.conllu_metadata import annotate_conllu
@@ -114,7 +114,7 @@ class SavedExportTests(unittest.TestCase):
         annotated = path.read_text()
         self.assertIn('# sent_id = ' + self.text_id + '-0001', annotated)
         self.assertEqual(token_rows(annotated), token_rows(self.conllu))
-        parsed = read_json(path.with_suffix('.json'))
+        [parsed] = read_jsonl(self.output / 'parses.jsonl')
         self.assertEqual(parsed['conllu_sha256'], digest(annotated))
         self.assertEqual(parsed['metadata_export']['source_conllu_sha256'], digest(self.conllu))
         self.assertEqual(parsed['parser'], read_json(self.parse_path)['parser'])
@@ -123,6 +123,9 @@ class SavedExportTests(unittest.TestCase):
         self.assertEqual(before, {str(p): p.read_bytes() for p in self.source.rglob('*') if p.is_file()})
         self.assertEqual(extract_folder(self.output)['extracted'], 1)
         self.assertEqual(check_folder(self.output)['checked'], 1)
+        exported_again = self.root / 'annotated_again'
+        self.assertEqual(export_conllu_metadata(self.output, exported_again)['annotated'], 1)
+        self.assertEqual(read_jsonl(exported_again / 'parses.jsonl')[0]['conllu_sha256'], digest(annotated))
 
     def test_recursive_cli_export_and_existing_output_rejection(self):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), patch('subprocess.Popen') as spawn:

@@ -65,6 +65,22 @@ that every imported annotation reproduces the old loader's behavior. Both
 implementations received the same integer-ID rows, with range/empty-node rows
 excluded. Source hashes are recorded in FEATURE_GUIDE.md and audit output.
 
+To rerun the retired tool, use revision `302b3986d6470ead5c38b3deed204b650bd0895d`
+for both the script and the KFA feature code. Match the TCBC_tools files using
+the [recorded source hashes](FEATURE_GUIDE.md#source-snapshot-and-verification).
+Use an environment with pandas and NumPy, and repeat the command for each of the
+three saved books listed above.
+
+```bash
+git worktree add --detach /tmp/ctrl-fin-gen-legacy-audit 302b3986d6470ead5c38b3deed204b650bd0895d
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/ctrl-fin-gen-legacy-audit/src \
+  python /tmp/ctrl-fin-gen-legacy-audit/scripts/audit_kfa_legacy.py \
+  --legacy-root /path/to/TCBC_tools \
+  --conllu /path/to/9789511214007_9_3.conllu \
+  --snippet-sentences 10 --max-units 20 --fused-forms keep \
+  --output /tmp/9789511214007_9_3-legacy-audit.csv
+```
+
 ## Real-input checks
 
 The new input reader processed all **525 TCBC books / 2,057,771 sentences** under
